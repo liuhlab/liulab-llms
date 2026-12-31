@@ -1,7 +1,12 @@
 # The lab gateway's settings. install.sh copies this file to /etc/labllm/settings.toml.
-# Each limit is the provider's own, from its console or its rate-limit page.
+# Each price or limit is the provider's own, from its pricing, console or rate-limit page.
 database = "host=/run/labllm-postgres dbname=labllm"
 retry_budget_minutes = 5
+
+# Missing from the pinned price table; from the Gemini API pricing page.
+[prices."gemini-helium"]
+input_usd_per_million = 1.50
+output_usd_per_million = 7.50
 
 # Shared by every TypeSafe key in the organization.
 [limits.typesafe]

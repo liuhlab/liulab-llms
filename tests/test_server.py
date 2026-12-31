@@ -308,6 +308,12 @@ def test_rate_limits_and_the_retry_budget_are_settings(tmp_path: Path) -> None:
     assert (load(None).limits, load(None).retry_budget_s) == ({}, BUDGET_S)
 
 
+def test_the_deployed_settings_price_gemini_helium() -> None:
+    settings = load(Path(__file__).resolve().parents[1] / "deploy/gateway/settings.toml")
+    form = {"provider": "gemini", "model": "gemini-helium"}
+    assert Prices(settings.prices).price(form) == Price(1.50e-6, 7.50e-6)
+
+
 def test_deepseek_gets_thinking_off_its_effort_and_a_strict_function_call() -> None:
     completion = Completion()
     model = Model("deepseek", "deepseek-v4-flash", thinking=False, effort="max", temperature=0)

@@ -27,7 +27,7 @@ the current deployment, is [gcp.md](gcp.md).
 - **Provider keys** travel from the admin's environment, or a mode-600 file the admin typed
   them into, to the VM's root-only file through standard input. Never print one, echo it, or put it on a command line. Check that a key
   exists by name only:
-  `printenv | cut -d= -f1 | grep -E '^(DEEPSEEK|TYPESAFE|OPENAI|ANTHROPIC)_API_KEY$'`.
+  `printenv | cut -d= -f1 | grep -E '^(DEEPSEEK|TYPESAFE|OPENAI|ANTHROPIC|GEMINI)_API_KEY$'`.
 - `ssh llm-gateway` is the admin's full shell: SkyPilot's SSH entry on the admin's machine.
 
 ## What runs on the VM
@@ -37,7 +37,7 @@ the current deployment, is [gcp.md](gcp.md).
 | `/opt/labllm/liulab-llms` | the repo at the release tag, with `pixi install --locked -e gateway` |
 | `/mnt/data/pgdata` | PostgreSQL's data, on the data disk |
 | `/etc/labllm/keys.env` | provider keys: root only, on the boot disk, so no backup holds them |
-| `/etc/labllm/settings.toml` | copied from `deploy/gateway/settings.toml`: the rate limits |
+| `/etc/labllm/settings.toml` | copied from `deploy/gateway/settings.toml`: prices and rate limits |
 | `labllm-postgres`, `labllm-gateway` | the two services, enabled at boot |
 | `labllm-dump.timer` | the nightly `pg_dump` to the backup bucket: a month's first under `monthly/`, kept three years, the rest under `nightly/`, kept 30 days |
 | `sudo labllm-db <tool>` | runs `psql`, `pg_dump` or `pg_restore` against the gateway's database |
@@ -52,7 +52,7 @@ the upgrade, and it restarts both services. Logs are in the journal:
 After first setup and after every rebuild, since a new VM has a new boot disk:
 
 ```bash
-env | grep -E '^(DEEPSEEK|TYPESAFE|OPENAI|ANTHROPIC)_API_KEY=' |
+env | grep -E '^(DEEPSEEK|TYPESAFE|OPENAI|ANTHROPIC|GEMINI)_API_KEY=' |
   ssh llm-gateway 'sudo sh -c "umask 077 && cat > /etc/labllm/keys.env" && sudo systemctl restart labllm-gateway'
 ```
 
