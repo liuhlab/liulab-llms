@@ -427,11 +427,12 @@ class Meter:
     ) -> JevReply:
         """Ask `model` closed questions about `description` on `/jev` and wait for its answers.
 
-        Supports ``"typesafe"``, ``"gemini"``, and ``"openai"`` decision models. `questions`
-        maps each question name to a Jev question object of type ``"noul"``, ``"choice"``, or
-        ``"score"``, such as ``{"type": "noul", "instructions": "Is it human?"}``; TypeSafe
-        models also pass other Jev question types through to TypeSafe's SDK. The reply answers
-        under the same names and omits unanswered or refused questions.
+        The gateway serves ``"typesafe"``, ``"gemini"``, and ``"openai"`` decision models.
+        `questions` maps each question name to a Jev question object of type ``"noul"``,
+        ``"choice"``, or ``"score"``, such as
+        ``{"type": "noul", "instructions": "Is it human?"}``; TypeSafe models also pass other
+        Jev question types through to TypeSafe's SDK. The reply answers under the same names
+        and omits unanswered or refused questions.
         """
         form = wire.jev_form(model, description=description, questions=questions)
         r = self._call(form, tag)

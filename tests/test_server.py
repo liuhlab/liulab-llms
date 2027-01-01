@@ -1269,6 +1269,10 @@ def test_a_route_prefixed_price_governs_that_route_without_changing_another_rout
             )
             with pytest.raises(Rejected):
                 chat_meter.chat(Model("openai", "jev-only"), user="hello")
+            with pytest.raises(Rejected):
+                chat_meter.chat(Model("openai", "jev:jev-only"), user="hello")
+            with pytest.raises(Rejected):
+                chat_meter.chat(Model("openai", "jev:gpt-6-luna"), user="hello")
 
     assert luna_jev.cost_usd == pytest.approx(12e-6)
     assert shared_jev.cost_usd == pytest.approx(24e-6)
@@ -1300,20 +1304,24 @@ GEMINI_DECISION_BODY = (
 )
 
 
-class GeminiApi:
-    """Plays Gemini's `/v1beta/decisions` HTTP API: keeps each request and its send time."""
+class DecisionApi:
+    """Plays a direct `/jev` decisions HTTP API: keeps each request and its send time."""
+
+    default_body: bytes = b""
 
     def __init__(
         self,
         status: int = 200,
-        body: bytes = GEMINI_DECISION_BODY,
+        body: bytes | None = None,
         error: Exception | None = None,
         *,
         times: int | None = None,
         headers: Mapping[str, str] | None = None,
         clock: FakeClock | None = None,
     ) -> None:
-        self.status, self.body, self.error = status, body, error
+        self.status = status
+        self.body = self.default_body if body is None else body
+        self.error = error
         self.times = times
         self.headers = {"content-type": "application/json", **(headers or {"retry-after": "0"})}
         self.clock = clock or FakeClock()
@@ -1324,10 +1332,16 @@ class GeminiApi:
         self.requests.append(request)
         self.sent_at.append(self.clock.now())
         if self.times is not None and len(self.requests) > self.times:
-            return httpx.Response(200, content=GEMINI_DECISION_BODY, headers=self.headers)
+            return httpx.Response(200, content=self.default_body, headers=self.headers)
         if self.error is not None:
             raise self.error
         return httpx.Response(self.status, content=self.body, headers=self.headers)
+
+
+class GeminiApi(DecisionApi):
+    """Plays Gemini's `/v1beta/decisions` HTTP API."""
+
+    default_body = GEMINI_DECISION_BODY
 
     def jev(self, prices: Prices | None = None) -> Jev:
         """The `/jev` dispatcher with `GeminiJev` wired to this transport."""
@@ -1524,9 +1538,10 @@ def test_gemini_decision_failures_retry_only_when_transient(
             assert [e.error for e in read_record(conninfo)] == [expected_error.reason]
 
 
-@pytest.mark.parametrize(
-    ("model", "description", "questions"),
-    [
+def test_a_gemini_decision_call_with_invalid_form_or_questions_is_rejected_unsent(
+    conninfo: str,
+) -> None:
+    cases: list[tuple[Model, Any, Mapping[str, Any]]] = [
         (dataclasses.replace(GEMINI_DECISION, thinking=False), "GSE1", QUESTIONS),
         (dataclasses.replace(GEMINI_DECISION, effort="low"), "GSE1", QUESTIONS),
         (dataclasses.replace(GEMINI_DECISION, temperature=0.0), "GSE1", QUESTIONS),
@@ -1564,36 +1579,48 @@ def test_gemini_decision_failures_retry_only_when_transient(
             "GSE1",
             {"q": {"type": "score", "instructions": "Rate.", "criteria": {"low": None}}},
         ),
-    ],
-    ids=[
-        "thinking",
-        "effort",
-        "temperature",
-        "non-str-description",
-        "box-question",
-        "rank-question",
-        "non-dict-question",
-        "missing-instructions",
-        "noul-list-criteria",
-        "choice-empty-criteria",
-        "choice-list-criteria",
-        "score-empty-criteria",
-        "score-dict-criteria",
-    ],
-)
-def test_a_gemini_decision_call_with_invalid_form_or_questions_is_rejected_unsent(
-    conninfo: str, model: Model, description: Any, questions: Mapping[str, Any]
-) -> None:
+    ]
+    raw_base = {"route": "jev", "provider": "gemini", "model": "gemini-decision-2"}
+    raw_forms: list[dict[str, Any]] = [
+        {**raw_base, "settings": {"max_output_tokens": 100}, "questions": QUESTIONS},
+        {**raw_base, "settings": {"max_output_tokens": 100}, "description": "GSE1"},
+        {
+            **raw_base,
+            "settings": {"max_output_tokens": 100, "temperature": 0.0},
+            "description": "GSE1",
+            "questions": QUESTIONS,
+        },
+        {
+            **raw_base,
+            "settings": {"max_output_tokens": 100},
+            "description": "GSE1",
+            "questions": {"roi": {"type": "box", "instructions": "Where?"}},
+        },
+    ]
     api = GeminiApi()
-    with (
-        gateway(conninfo, {"jev": api.jev()}, prices=GEMINI_PRICES) as gw,
-        gw.meter("upfront", ceiling_usd=1.0) as m,
-        pytest.raises(Rejected) as refused,
-    ):
-        m.jev(model, description=description, questions=questions)
+    clock = FakeClock()
+    with Record(conninfo) as record:
+        server = Server(record, Prices(GEMINI_PRICES), {"jev": api.jev()}, clock=clock)
+        with running(server) as url:
+            transport = HttpTransport(url)
+            gw = Gateway(repo="tests", person="ann", transport=transport, clock=clock)
+            with gw.meter("upfront", ceiling_usd=1.0) as m:
+                for model, description, questions in cases:
+                    with pytest.raises(Rejected) as refused:
+                        m.jev(model, description=description, questions=questions)
+                    assert refused.value.cost_usd == 0.0
+                for raw_form in raw_forms:
+                    body = wire.Call(
+                        raw_form, m.id, "upfront", 1.0, False, "ann", "tests", None
+                    ).encode()
+                    with pytest.raises(Rejected) as raw_refused:
+                        wire.decode_response(*transport.send("/jev", body))
+                    assert raw_refused.value.cost_usd == 0.0
     assert api.requests == []
-    assert refused.value.cost_usd == 0.0
-    assert [e.error for e in read_record(conninfo)] == ["rejected"]
+    assert m.spent_usd == 0.0
+    records = read_record(conninfo)
+    assert [e.error for e in records] == ["rejected"] * 10
+    assert all(e.cost_usd == 0.0 for e in records)
 
 
 def test_a_gateway_with_no_gemini_key_serves_other_calls_and_rejects_gemini_decisions(
@@ -1650,34 +1677,10 @@ OPENAI_DECISION_BODY = (
 )
 
 
-class OpenAIApi:
-    """Plays OpenAI's `/v1/decisions` HTTP API: keeps each request and its send time."""
+class OpenAIApi(DecisionApi):
+    """Plays OpenAI's `/v1/decisions` HTTP API."""
 
-    def __init__(
-        self,
-        status: int = 200,
-        body: bytes = OPENAI_DECISION_BODY,
-        error: Exception | None = None,
-        *,
-        times: int | None = None,
-        headers: Mapping[str, str] | None = None,
-        clock: FakeClock | None = None,
-    ) -> None:
-        self.status, self.body, self.error = status, body, error
-        self.times = times
-        self.headers = {"content-type": "application/json", **(headers or {"retry-after": "0"})}
-        self.clock = clock or FakeClock()
-        self.requests: list[httpx.Request] = []
-        self.sent_at: list[float] = []
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        self.requests.append(request)
-        self.sent_at.append(self.clock.now())
-        if self.times is not None and len(self.requests) > self.times:
-            return httpx.Response(200, content=OPENAI_DECISION_BODY, headers=self.headers)
-        if self.error is not None:
-            raise self.error
-        return httpx.Response(self.status, content=self.body, headers=self.headers)
+    default_body = OPENAI_DECISION_BODY
 
     def jev(self, prices: Prices | None = None) -> Jev:
         """The `/jev` dispatcher with `OpenAIJev` wired to this transport."""
@@ -1990,32 +1993,30 @@ def test_openai_decision_failures_retry_only_when_transient(
             assert [e.error for e in read_record(conninfo)] == [expected_error.reason]
 
 
-@pytest.mark.parametrize(
-    ("model", "description", "questions", "env_key"),
-    [
+def test_an_openai_decision_call_with_invalid_form_questions_or_missing_key_is_rejected_unsent(
+    conninfo: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases: list[tuple[Model, Any, Mapping[str, Any]]] = [
         (
             OPENAI_DECISION,
             "GSE1",
             {"q": {"type": "choice", "instructions": "Pick.", "criteria": {}}},
-            "test-openai-key",
         ),
         (
             OPENAI_DECISION,
             "GSE1",
             {"q": {"type": "choice", "instructions": "Pick.", "criteria": {"only": "one"}}},
-            "test-openai-key",
         ),
         (
             OPENAI_DECISION,
             "GSE1",
             {"q": {"type": "score", "instructions": "Rate.", "criteria": []}},
-            "test-openai-key",
         ),
         (
             OPENAI_DECISION,
             "GSE1",
             {"q": {"type": "score", "instructions": "Rate.", "criteria": ["low"]}},
-            "test-openai-key",
         ),
         (
             OPENAI_DECISION,
@@ -2027,111 +2028,75 @@ def test_openai_decision_failures_retry_only_when_transient(
                     "criteria": {"yes": "two mates"},
                 }
             },
-            "test-openai-key",
         ),
-        (
-            OPENAI_DECISION,
-            "GSE1",
-            {"roi": {"type": "box", "instructions": "Where?"}},
-            "test-openai-key",
-        ),
+        (OPENAI_DECISION, "GSE1", {"roi": {"type": "box", "instructions": "Where?"}}),
         (
             OPENAI_DECISION,
             "GSE1",
             {"order": {"type": "rank", "instructions": "Order them.", "criteria": ["a", "b"]}},
-            "test-openai-key",
         ),
-        (
-            dataclasses.replace(OPENAI_DECISION, thinking=False),
-            "GSE1",
-            OPENAI_QUESTIONS,
-            "test-openai-key",
-        ),
-        (
-            dataclasses.replace(OPENAI_DECISION, effort="low"),
-            "GSE1",
-            OPENAI_QUESTIONS,
-            "test-openai-key",
-        ),
-        (
-            dataclasses.replace(OPENAI_DECISION, temperature=0.0),
-            "GSE1",
-            OPENAI_QUESTIONS,
-            "test-openai-key",
-        ),
-        (OPENAI_DECISION, 123, OPENAI_QUESTIONS, "test-openai-key"),
-        (OPENAI_DECISION, "GSE1", OPENAI_QUESTIONS, None),
-        (OPENAI_DECISION, "GSE1", OPENAI_QUESTIONS, ""),
-    ],
-    ids=[
-        "choice-empty-criteria",
-        "choice-one-option",
-        "score-empty-criteria",
-        "score-one-level",
-        "noul-non-empty-criteria",
-        "box-question",
-        "rank-question",
-        "thinking",
-        "effort",
-        "temperature",
-        "non-str-description",
-        "missing-openai-key",
-        "blank-openai-key",
-    ],
-)
-def test_an_openai_decision_call_with_invalid_form_questions_or_missing_key_is_rejected_unsent(
-    conninfo: str,
-    monkeypatch: pytest.MonkeyPatch,
-    model: Model,
-    description: Any,
-    questions: Mapping[str, Any],
-    env_key: str | None,
-) -> None:
-    if env_key is None:
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    else:
-        monkeypatch.setenv("OPENAI_API_KEY", env_key)
+        (dataclasses.replace(OPENAI_DECISION, thinking=False), "GSE1", OPENAI_QUESTIONS),
+        (dataclasses.replace(OPENAI_DECISION, effort="low"), "GSE1", OPENAI_QUESTIONS),
+        (dataclasses.replace(OPENAI_DECISION, temperature=0.0), "GSE1", OPENAI_QUESTIONS),
+        (OPENAI_DECISION, 123, OPENAI_QUESTIONS),
+    ]
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     prices_map = {**PRICES, **GEMINI_PRICES, **OPENAI_PRICES}
     table = Prices(prices_map)
     openai_api = OpenAIApi()
     ts_api = JevApi()
     gemini_api = GeminiApi()
-    jev_providers: dict[str, Provider] = {
-        "typesafe": TypeSafeJev(
-            table, api_key="test-ts-key", transport=httpx2.MockTransport(ts_api)
-        ),
-        "gemini": GeminiJev(
-            table, api_key="test-gemini-key", transport=httpx.MockTransport(gemini_api)
-        ),
-    }
-    if env_key is not None:
-        # Leave `"openai"` to `Jev`'s own default when `OPENAI_API_KEY` is absent; inject the
-        # mock transport otherwise so any mistaken send stays offline and fails the assertion.
-        jev_providers["openai"] = OpenAIJev(table, transport=httpx.MockTransport(openai_api))
     providers = {
         "chat": stand_in(lambda form: "ok", prices_map),
-        "jev": Jev(table, providers=jev_providers),
+        "jev": Jev(
+            table,
+            providers={
+                "typesafe": TypeSafeJev(
+                    table, api_key="test-ts-key", transport=httpx2.MockTransport(ts_api)
+                ),
+                "gemini": GeminiJev(
+                    table, api_key="test-gemini-key", transport=httpx.MockTransport(gemini_api)
+                ),
+                "openai": OpenAIJev(table, transport=httpx.MockTransport(openai_api)),
+            },
+        ),
     }
     with (
         gateway(conninfo, providers, prices=prices_map, retry_budget_s=0.0) as gw,
         gw.meter("upfront", ceiling_usd=1.0) as m,
     ):
-        with pytest.raises(Rejected) as refused:
-            m.jev(model, description=description, questions=questions)
-        if not env_key:
-            assert "OPENAI_API_KEY" in str(refused.value)
-            assert m.chat(CHAT, user="hello").text == "ok"
-            assert "assay" in m.jev(JEV_MODEL, description="GSE1", questions=QUESTIONS).answers
-            assert (
-                m.jev(GEMINI_DECISION, description="GSE1", questions=GEMINI_QUESTIONS).answers[
-                    "paired"
-                ]["noul"]
-                == 0.9
-            )
+        with pytest.raises(Rejected, match="OPENAI_API_KEY") as missing:
+            m.jev(OPENAI_DECISION, description="GSE1", questions=OPENAI_QUESTIONS)
+        assert missing.value.cost_usd == 0.0
+        assert m.chat(CHAT, user="hello").text == "ok"
+        assert "assay" in m.jev(JEV_MODEL, description="GSE1", questions=QUESTIONS).answers
+        assert (
+            m.jev(GEMINI_DECISION, description="GSE1", questions=GEMINI_QUESTIONS).answers[
+                "paired"
+            ]["noul"]
+            == 0.9
+        )
+        monkeypatch.setenv("OPENAI_API_KEY", "")
+        with pytest.raises(Rejected, match="OPENAI_API_KEY") as blank:
+            m.jev(OPENAI_DECISION, description="GSE2", questions=OPENAI_QUESTIONS)
+        assert blank.value.cost_usd == 0.0
+        monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+        for model, description, questions in cases:
+            with pytest.raises(Rejected) as refused:
+                m.jev(model, description=description, questions=questions)
+            assert refused.value.cost_usd == 0.0
     assert openai_api.requests == []
-    assert refused.value.cost_usd == 0.0
-    expected_errors = ["rejected", None, None, None] if not env_key else ["rejected"]
-    assert [e.error for e in read_record(conninfo)] == expected_errors
+    assert (len(ts_api.requests), len(gemini_api.requests)) == (1, 1)
+    records = read_record(conninfo)
+    assert [e.error for e in records] == [
+        "rejected",
+        None,
+        None,
+        None,
+        "rejected",
+        *(["rejected"] * 7),
+    ]
+    assert [e.cost_usd for e in records if e.error == "rejected"] == [0.0] * 9
 
 
 # The next test without its price lookup, whose LiteLLM import is too slow for the default run.

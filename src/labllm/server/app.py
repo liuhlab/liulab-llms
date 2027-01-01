@@ -316,6 +316,25 @@ class Server:
             return gate, pause
 
 
+def check_jev_form(form: dict[str, Any]) -> None:
+    """Refuse a `/jev` form lacking a description or questions, or setting chat settings.
+
+    Raises
+    ------
+    Rejected
+        `description` is not a string, `questions` is not a mapping, `settings` is not a
+        mapping, or `thinking`, `effort` or `temperature` is set.
+    """
+    if not isinstance(form.get("questions"), dict) or not isinstance(form.get("description"), str):
+        raise Rejected("a Jev call needs a description and its questions by name")
+    settings = form.get("settings")
+    if not isinstance(settings, dict):
+        raise Rejected("not a call: its form lacks a provider, a model or an output limit")
+    unused = [k for k in ("thinking", "effort", "temperature") if settings.get(k) is not None]
+    if unused:
+        raise Rejected(f"Jev takes no {', '.join(unused)}")
+
+
 def _check(form: dict[str, Any]) -> None:
     settings = form.get("settings")
     if (
@@ -325,6 +344,8 @@ def _check(form: dict[str, Any]) -> None:
         or not isinstance(settings.get("max_output_tokens"), int)
     ):
         raise Rejected("not a call: its form lacks a provider, a model or an output limit")
+    if form.get("route") == "jev":
+        check_jev_form(form)
 
 
 class _HTTPServer(ThreadingHTTPServer):

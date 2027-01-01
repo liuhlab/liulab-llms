@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 from labllm.errors import ProviderExhausted, ProviderUnavailable, Rejected, Stopped
-from labllm.server.app import Attempt, Provider, retry_after_s
+from labllm.server.app import Attempt, Provider, check_jev_form, retry_after_s
 from labllm.server.prices import Prices
 
 if TYPE_CHECKING:
@@ -132,19 +132,13 @@ class TypeSafeJev:
             return self._client
 
 
-class GeminiJev:
-    """Sends a `/jev` form directly to Gemini's `/v1beta/decisions` endpoint, once.
+class _HttpDecisions:
+    """Lazy `httpx.Client` and JSON POST sender for a direct `/jev` decisions endpoint."""
 
-    Parameters
-    ----------
-    prices
-        Prices each response from its usage.
-    api_key
-        Gemini's key. By default ``GEMINI_API_KEY`` is read at the first Gemini `/jev` call,
-        so a gateway without it still starts and serves other routes and providers.
-    transport
-        An ``httpx`` transport, so a test can play Gemini's HTTP API.
-    """
+    _provider: str
+    _label: str
+    _env_var: str
+    _url: str
 
     def __init__(
         self,
@@ -159,6 +153,61 @@ class GeminiJev:
         self._client: httpx.Client | None = None
         self._resolved_key = ""
         self._lock = threading.Lock()
+
+    def _headers(self, key: str) -> dict[str, str]:
+        raise NotImplementedError
+
+    def _post(self, payload: dict[str, Any]) -> "tuple[httpx.Response, dict[str, Any]]":
+        client, key = self._http()
+        content = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+        headers = {**self._headers(key), "content-type": "application/json"}
+        import httpx
+
+        try:
+            response = client.post(self._url, content=content, headers=headers)
+        except httpx.HTTPError as e:
+            raise ProviderUnavailable(f"{self._provider} failed: {e}") from e
+        return response, decode_decision_body(self._provider, response)
+
+    def _http(self) -> "tuple[httpx.Client, str]":
+        with self._lock:
+            if self._client is None:
+                key = self._api_key if self._api_key is not None else os.environ.get(self._env_var)
+                if not key:
+                    raise Rejected(
+                        f"the gateway has no {self._label} API key: {self._env_var} is unset"
+                    )
+                import httpx
+
+                self._client = httpx.Client(
+                    timeout=httpx.Timeout(600.0, connect=5.0),
+                    transport=self._transport,
+                )
+                self._resolved_key = key
+            return self._client, self._resolved_key
+
+
+class GeminiJev(_HttpDecisions):
+    """Sends a `/jev` form directly to Gemini's `/v1beta/decisions` endpoint, once.
+
+    Parameters
+    ----------
+    prices
+        Prices each response from its usage.
+    api_key
+        Gemini's key. By default it reads ``GEMINI_API_KEY`` at the first Gemini `/jev` call,
+        so a gateway without it still starts and serves other routes and providers.
+    transport
+        An ``httpx`` transport, so a test can play Gemini's HTTP API.
+    """
+
+    _provider = "gemini"
+    _label = "Gemini"
+    _env_var = "GEMINI_API_KEY"
+    _url = _GEMINI_URL
+
+    def _headers(self, key: str) -> dict[str, str]:
+        return {"x-goog-api-key": key}
 
     def __call__(self, form: dict[str, Any]) -> Attempt:
         """Send `form` once to Gemini's decisions endpoint and return what came back.
@@ -178,31 +227,23 @@ class GeminiJev:
             raise Rejected(f"GeminiJev takes gemini models, not {form['provider']} ones")
         check_jev_form(form)
         check_decision_questions(form["questions"], min_options=1)
-        client, key = self._http()
-        payload = {
-            "model": form["model"],
-            "input": [{"type": "text", "text": form["description"]}],
-            "questions": form["questions"],
-        }
-        content = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
-        headers = {"x-goog-api-key": key, "content-type": "application/json"}
-        import httpx
-
-        try:
-            response = client.post(_GEMINI_URL, content=content, headers=headers)
-        except httpx.HTTPError as e:
-            raise ProviderUnavailable(f"gemini failed: {e}") from e
-        body = decode_decision_body("gemini", response)
+        response, body = self._post(
+            {
+                "model": form["model"],
+                "input": [{"type": "text", "text": form["description"]}],
+                "questions": form["questions"],
+            }
+        )
         feedback = body.get("prompt_feedback")
         block_reason = feedback.get("block_reason") if isinstance(feedback, dict) else None
         if block_reason is not None:
-            tokens = _gemini_tokens(body.get("usage"))
+            tokens = _tokens(body.get("usage"), "total_input_tokens", "total_output_tokens")
             err = Rejected(f"gemini blocked the prompt: {block_reason}")
             if tokens is not None:
                 err.cost_usd = self._prices.tokens_cost(form, *tokens)
             raise err
         answers, usage = body.get("answers"), body.get("usage")
-        tokens = _gemini_tokens(usage)
+        tokens = _tokens(usage, "total_input_tokens", "total_output_tokens")
         if not isinstance(answers, dict) or not isinstance(usage, dict) or tokens is None:
             raise ProviderUnavailable(
                 "gemini's response lacks valid answers or usage",
@@ -219,25 +260,8 @@ class GeminiJev:
             input_tokens=input_tokens,
         )
 
-    def _http(self) -> "tuple[httpx.Client, str]":
-        with self._lock:
-            if self._client is None:
-                key = (
-                    self._api_key if self._api_key is not None else os.environ.get("GEMINI_API_KEY")
-                )
-                if not key:
-                    raise Rejected("the gateway has no Gemini API key: GEMINI_API_KEY is unset")
-                import httpx
 
-                self._client = httpx.Client(
-                    timeout=httpx.Timeout(600.0, connect=5.0),
-                    transport=self._transport,
-                )
-                self._resolved_key = key
-            return self._client, self._resolved_key
-
-
-class OpenAIJev:
+class OpenAIJev(_HttpDecisions):
     """Sends a `/jev` form directly to OpenAI's `/v1/decisions` endpoint, once.
 
     Parameters
@@ -245,25 +269,19 @@ class OpenAIJev:
     prices
         Prices each response from its usage.
     api_key
-        OpenAI's key. By default ``OPENAI_API_KEY`` is read at the first OpenAI `/jev` call,
+        OpenAI's key. By default it reads ``OPENAI_API_KEY`` at the first OpenAI `/jev` call,
         so a gateway without it still starts and serves other routes and providers.
     transport
         An ``httpx`` transport, so a test can play OpenAI's HTTP API.
     """
 
-    def __init__(
-        self,
-        prices: Prices,
-        *,
-        api_key: str | None = None,
-        transport: "httpx.BaseTransport | None" = None,
-    ) -> None:
-        self._prices = prices
-        self._api_key = api_key
-        self._transport = transport
-        self._client: httpx.Client | None = None
-        self._resolved_key = ""
-        self._lock = threading.Lock()
+    _provider = "openai"
+    _label = "OpenAI"
+    _env_var = "OPENAI_API_KEY"
+    _url = _OPENAI_URL
+
+    def _headers(self, key: str) -> dict[str, str]:
+        return {"authorization": f"Bearer {key}"}
 
     def __call__(self, form: dict[str, Any]) -> Attempt:
         """Send `form` once to OpenAI's decisions endpoint and return Jev-shaped answers.
@@ -283,24 +301,16 @@ class OpenAIJev:
             raise Rejected(f"OpenAIJev takes openai models, not {form['provider']} ones")
         check_jev_form(form)
         check_decision_questions(form["questions"], min_options=2, allow_noul_criteria=False)
-        client, key = self._http()
-        payload = {
-            "model": form["model"],
-            "input": form["description"],
-            "questions": _openai_questions(form["questions"]),
-        }
-        content = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
-        headers = {"authorization": f"Bearer {key}", "content-type": "application/json"}
-        import httpx
-
-        try:
-            response = client.post(_OPENAI_URL, content=content, headers=headers)
-        except httpx.HTTPError as e:
-            raise ProviderUnavailable(f"openai failed: {e}") from e
-        body = decode_decision_body("openai", response)
+        response, body = self._post(
+            {
+                "model": form["model"],
+                "input": form["description"],
+                "questions": _openai_questions(form["questions"]),
+            }
+        )
         mapped = _openai_answers(body.get("answers"))
         usage = body.get("usage")
-        tokens = _openai_tokens(usage)
+        tokens = _tokens(usage, "input_tokens", "output_tokens")
         if mapped is None or not isinstance(usage, dict) or tokens is None:
             raise ProviderUnavailable(
                 "openai's response lacks valid answers or usage",
@@ -316,23 +326,6 @@ class OpenAIJev:
             response=body,
             input_tokens=input_tokens,
         )
-
-    def _http(self) -> "tuple[httpx.Client, str]":
-        with self._lock:
-            if self._client is None:
-                key = (
-                    self._api_key if self._api_key is not None else os.environ.get("OPENAI_API_KEY")
-                )
-                if not key:
-                    raise Rejected("the gateway has no OpenAI API key: OPENAI_API_KEY is unset")
-                import httpx
-
-                self._client = httpx.Client(
-                    timeout=httpx.Timeout(600.0, connect=5.0),
-                    transport=self._transport,
-                )
-                self._resolved_key = key
-            return self._client, self._resolved_key
 
 
 class Jev:
@@ -374,34 +367,29 @@ class Jev:
         return provider(form)
 
 
-def check_jev_form(form: dict[str, Any]) -> None:
-    """Refuse a `/jev` form lacking a description or questions, or setting chat settings.
-
-    Raises
-    ------
-    Rejected
-        `description` is not a string, `questions` is not a mapping, or `thinking`, `effort`
-        or `temperature` is set.
-    """
-    if not isinstance(form.get("questions"), dict) or not isinstance(form.get("description"), str):
-        raise Rejected("a Jev call needs a description and its questions by name")
-    unused = [k for k in ("thinking", "effort", "temperature") if form["settings"][k] is not None]
-    if unused:
-        raise Rejected(f"Jev takes no {', '.join(unused)}")
-
-
 def check_decision_questions(
     questions: Mapping[str, Any],
     *,
     min_options: int = 1,
     allow_noul_criteria: bool = True,
 ) -> None:
-    """Validate `/jev` questions for Gemini (`min_options=1`) or OpenAI (`min_options=2`).
+    """Refuse a `questions` mapping whose entries break `/jev` decision rules.
+
+    Parameters
+    ----------
+    questions
+        Question objects by name, each of type ``"noul"``, ``"choice"``, or ``"score"`` with
+        string ``"instructions"``.
+    min_options
+        Minimum number of ``"criteria"`` entries required on ``"choice"`` and ``"score"``
+        questions.
+    allow_noul_criteria
+        Whether a ``"noul"`` question may carry a non-empty ``"criteria"`` mapping.
 
     Raises
     ------
     Rejected
-        An entry is not a valid `noul`, `choice`, or `score` question for the provider.
+        An entry violates these question, instructions, or criteria rules.
     """
     for name, question in questions.items():
         if not isinstance(name, str) or not isinstance(question, dict):
@@ -477,22 +465,11 @@ def _is_number(value: Any) -> TypeGuard[int | float]:
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _gemini_tokens(usage: Any) -> tuple[int, int] | None:
+def _tokens(usage: Any, input_key: str, output_key: str) -> tuple[int, int] | None:
     if not isinstance(usage, dict):
         return None
-    input_tokens = usage.get("total_input_tokens")
-    raw_out = usage.get("total_output_tokens")
-    output_tokens = 0 if raw_out is None else raw_out
-    if not _is_count(input_tokens) or not _is_count(output_tokens):
-        return None
-    return input_tokens, output_tokens
-
-
-def _openai_tokens(usage: Any) -> tuple[int, int] | None:
-    if not isinstance(usage, dict):
-        return None
-    input_tokens = usage.get("input_tokens")
-    raw_out = usage.get("output_tokens")
+    input_tokens = usage.get(input_key)
+    raw_out = usage.get(output_key)
     output_tokens = 0 if raw_out is None else raw_out
     if not _is_count(input_tokens) or not _is_count(output_tokens):
         return None

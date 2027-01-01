@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from types import ModuleType
 from typing import Any
 
+from labllm import wire
 from labllm.errors import Rejected
 from labllm.model import Price
 from labllm.peak import OffPeak
@@ -33,14 +34,21 @@ class Prices:
     """
 
     def __init__(self, settings: Mapping[str, Price] | None = None) -> None:
-        self._settings = dict(settings or {})
+        self._by_route: dict[tuple[str, str], Price] = {}
+        self._by_model: dict[str, Price] = {}
+        for key, price in (settings or {}).items():
+            route, sep, model = key.partition(":")
+            if sep and route in wire.PATHS:
+                self._by_route[(route, model)] = price
+            else:
+                self._by_model[key] = price
 
     def _setting(self, form: dict[str, Any]) -> Price | None:
         name = form["model"]
         route = form.get("route")
-        if isinstance(route, str) and f"{route}:{name}" in self._settings:
-            return self._settings[f"{route}:{name}"]
-        return self._settings.get(name)
+        if isinstance(route, str) and (route, name) in self._by_route:
+            return self._by_route[(route, name)]
+        return self._by_model.get(name)
 
     def price(self, form: dict[str, Any]) -> Price:
         """Return the price of the form's model at its dearest hour, and its off-peak hours.
