@@ -1,17 +1,33 @@
 """Closed-question providers on the `/jev` route, dispatched by the request form's provider."""
 
 import json
+import os
 import threading
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
-from labllm.errors import ProviderExhausted, ProviderUnavailable, Rejected
+from labllm.errors import ProviderExhausted, ProviderUnavailable, Rejected, Stopped
 from labllm.server.app import Attempt, Provider, retry_after_s
 from labllm.server.prices import Prices
 
 if TYPE_CHECKING:
+    import httpx
     import httpx2
     from typesafe_sdk import TypeSafeClient
+
+_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
+
+#: Substrings in an HTTP error body that mean a prepaid balance or spend cap is used up.
+_EXHAUSTED_MARKERS = (
+    "credit_balance_exhausted",
+    "insufficient_quota",
+    "insufficient balance",
+    "credit balance is too low",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+)
+_REFUSAL_STATUSES = (400, 401, 403, 404, 422)
 
 #: The SDK's errors for a request Jev calls malformed or unauthorized.
 _REFUSALS = (
@@ -114,6 +130,111 @@ class TypeSafeJev:
             return self._client
 
 
+class GeminiJev:
+    """Sends a `/jev` form directly to Gemini's `/v1beta/decisions` endpoint, once.
+
+    Parameters
+    ----------
+    prices
+        Prices each response from its usage.
+    api_key
+        Gemini's key. By default ``GEMINI_API_KEY`` is read at the first Gemini `/jev` call,
+        so a gateway without it still starts and serves other routes and providers.
+    transport
+        An ``httpx`` transport, so a test can play Gemini's HTTP API.
+    """
+
+    def __init__(
+        self,
+        prices: Prices,
+        *,
+        api_key: str | None = None,
+        transport: "httpx.BaseTransport | None" = None,
+    ) -> None:
+        self._prices = prices
+        self._api_key = api_key
+        self._transport = transport
+        self._client: httpx.Client | None = None
+        self._resolved_key = ""
+        self._lock = threading.Lock()
+
+    def __call__(self, form: dict[str, Any]) -> Attempt:
+        """Send `form` once to Gemini's decisions endpoint and return what came back.
+
+        Raises
+        ------
+        ProviderExhausted
+            Gemini answered 402 or reported an exhausted balance or spend cap.
+        Rejected
+            Gemini refused or blocked the request, the gateway has no ``GEMINI_API_KEY``, or the
+            form asks for a setting or question Gemini does not take.
+        ProviderUnavailable
+            Gemini failed in any other way, overload and rate limits included, or its response
+            lacks valid answers or usage. Empty answers are returned, not raised.
+        """
+        if form["provider"] != "gemini":
+            raise Rejected(f"GeminiJev takes gemini models, not {form['provider']} ones")
+        check_jev_form(form)
+        check_decision_questions(form["questions"], min_options=1)
+        client, key = self._http()
+        payload = {
+            "model": form["model"],
+            "input": [{"type": "text", "text": form["description"]}],
+            "questions": form["questions"],
+        }
+        content = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+        headers = {"x-goog-api-key": key, "content-type": "application/json"}
+        import httpx
+
+        try:
+            response = client.post(_GEMINI_URL, content=content, headers=headers)
+        except httpx.HTTPError as e:
+            raise ProviderUnavailable(f"gemini failed: {e}") from e
+        body = decode_decision_body("gemini", response)
+        feedback = body.get("prompt_feedback")
+        block_reason = feedback.get("block_reason") if isinstance(feedback, dict) else None
+        if block_reason is not None:
+            tokens = _gemini_tokens(body.get("usage"))
+            err = Rejected(f"gemini blocked the prompt: {block_reason}")
+            if tokens is not None:
+                err.cost_usd = self._prices.tokens_cost(form, *tokens)
+            raise err
+        answers, usage = body.get("answers"), body.get("usage")
+        tokens = _gemini_tokens(usage)
+        if not isinstance(answers, dict) or not isinstance(usage, dict) or tokens is None:
+            raise ProviderUnavailable(
+                "gemini's response lacks valid answers or usage",
+                status=200,
+                retry_after_s=retry_after_s(response.headers),
+            )
+        input_tokens, output_tokens = tokens
+        cost = self._prices.tokens_cost(form, input_tokens, output_tokens)
+        return Attempt(
+            output=answers,
+            usage=usage,
+            cost_usd=cost,
+            response=body,
+            input_tokens=input_tokens,
+        )
+
+    def _http(self) -> "tuple[httpx.Client, str]":
+        with self._lock:
+            if self._client is None:
+                key = (
+                    self._api_key if self._api_key is not None else os.environ.get("GEMINI_API_KEY")
+                )
+                if not key:
+                    raise Rejected("the gateway has no Gemini API key: GEMINI_API_KEY is unset")
+                import httpx
+
+                self._client = httpx.Client(
+                    timeout=httpx.Timeout(600.0, connect=5.0),
+                    transport=self._transport,
+                )
+                self._resolved_key = key
+            return self._client, self._resolved_key
+
+
 class Jev:
     """Dispatches each `/jev` call to the provider its request form names.
 
@@ -133,6 +254,7 @@ class Jev:
     ) -> None:
         self._providers: dict[str, Provider] = {
             "typesafe": TypeSafeJev(prices),
+            "gemini": GeminiJev(prices),
             **(providers or {}),
         }
 
@@ -165,6 +287,100 @@ def check_jev_form(form: dict[str, Any]) -> None:
     unused = [k for k in ("thinking", "effort", "temperature") if form["settings"][k] is not None]
     if unused:
         raise Rejected(f"Jev takes no {', '.join(unused)}")
+
+
+def check_decision_questions(
+    questions: Mapping[str, Any],
+    *,
+    min_options: int = 1,
+    allow_noul_criteria: bool = True,
+) -> None:
+    """Validate `/jev` questions for Gemini (`min_options=1`) or OpenAI (`min_options=2`).
+
+    Raises
+    ------
+    Rejected
+        An entry is not a valid `noul`, `choice`, or `score` question for the provider.
+    """
+    for name, question in questions.items():
+        if not isinstance(name, str) or not isinstance(question, dict):
+            raise Rejected(f"question {name!r} must be an object")
+        if not isinstance(question.get("instructions"), str):
+            raise Rejected(f"question {name!r} needs string instructions")
+        kind = question.get("type")
+        criteria = question.get("criteria")
+        if kind == "noul":
+            if criteria is not None and not isinstance(criteria, dict):
+                raise Rejected(f"noul question {name!r} criteria must be a mapping")
+            if not allow_noul_criteria and criteria:
+                raise Rejected(f"noul question {name!r} takes no criteria on this provider")
+        elif kind == "choice":
+            if not isinstance(criteria, dict) or len(criteria) < min_options:
+                raise Rejected(
+                    f"choice question {name!r} needs a criteria mapping with >= {min_options} item(s)"
+                )
+        elif kind == "score":
+            if not isinstance(criteria, list) or len(criteria) < min_options:
+                raise Rejected(
+                    f"score question {name!r} needs a criteria list with >= {min_options} level(s)"
+                )
+        else:
+            raise Rejected(f"the jev decisions route does not take {kind!r} questions")
+
+
+def http_failure(provider: str, response: "httpx.Response") -> Stopped | Rejected:
+    """Classify a non-200 HTTP response from a direct `/jev` provider."""
+    status = response.status_code
+    text = response.text
+    detail = text[:500] or f"HTTP {status}"
+    said = text.lower()
+    if status == 402 or any(marker in said for marker in _EXHAUSTED_MARKERS):
+        return ProviderExhausted(
+            f"{provider} says its balance or cap is used up ({status}): {detail}"
+        )
+    if status in _REFUSAL_STATUSES:
+        return Rejected(f"{provider} refused the request ({status}): {detail}")
+    return ProviderUnavailable(
+        f"{provider} failed ({status}): {detail}",
+        status=status,
+        retry_after_s=retry_after_s(response.headers),
+    )
+
+
+def decode_decision_body(provider: str, response: "httpx.Response") -> dict[str, Any]:
+    """Parse a 200 response body into a JSON object, raising the mapped error otherwise."""
+    if response.status_code != 200:
+        raise http_failure(provider, response)
+    try:
+        body = json.loads(response.content)
+    except ValueError as e:
+        raise ProviderUnavailable(
+            f"{provider} sent invalid JSON: {e}",
+            status=200,
+            retry_after_s=retry_after_s(response.headers),
+        ) from e
+    if not isinstance(body, dict):
+        raise ProviderUnavailable(
+            f"{provider}'s response is not a JSON object",
+            status=200,
+            retry_after_s=retry_after_s(response.headers),
+        )
+    return body
+
+
+def _is_count(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _gemini_tokens(usage: Any) -> tuple[int, int] | None:
+    if not isinstance(usage, dict):
+        return None
+    input_tokens = usage.get("total_input_tokens")
+    raw_out = usage.get("total_output_tokens")
+    output_tokens = 0 if raw_out is None else raw_out
+    if not _is_count(input_tokens) or not _is_count(output_tokens):
+        return None
+    return input_tokens, output_tokens
 
 
 def _check(form: dict[str, Any]) -> None:

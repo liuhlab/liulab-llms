@@ -8,6 +8,10 @@ retry_budget_minutes = 5
 input_usd_per_million = 1.50
 output_usd_per_million = 7.50
 
+[prices."gemini-decision-2"]
+input_usd_per_million = 0.10
+output_usd_per_million = 0.0
+
 # Shared by every TypeSafe key in the organization.
 [limits.typesafe]
 requests_per_second = 80

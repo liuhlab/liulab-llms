@@ -45,7 +45,7 @@ from labllm.retry import BUDGET_S
 from labllm.server import Attempt, Prices, Provider, Record, Server
 from labllm.server.__main__ import main
 from labllm.server.chat import LiteLLMChat, request
-from labllm.server.jev import Jev, TypeSafeJev
+from labllm.server.jev import GeminiJev, Jev, TypeSafeJev
 from labllm.server.limits import RateLimit
 from labllm.server.prices import litellm
 from labllm.server.settings import load
@@ -312,6 +312,18 @@ def test_the_deployed_settings_price_gemini_helium() -> None:
     settings = load(Path(__file__).resolve().parents[1] / "deploy/gateway/settings.toml")
     form = {"provider": "gemini", "model": "gemini-helium"}
     assert Prices(settings.prices).price(form) == Price(1.50e-6, 7.50e-6)
+
+
+def test_the_deployed_settings_price_gemini_decision_2() -> None:
+    settings = load(Path(__file__).resolve().parents[1] / "deploy/gateway/settings.toml")
+    form = {"route": "jev", "provider": "gemini", "model": "gemini-decision-2"}
+    price = Prices(settings.prices).price(form)
+    # 0.10 / 1e6 differs from the 1e-7 literal in the last IEEE 754 bit.
+    assert (price.input_usd_per_token, price.output_usd_per_token, price.off_peak) == (
+        pytest.approx(1e-7),
+        0.0,
+        None,
+    )
 
 
 def test_deepseek_gets_thinking_off_its_effort_and_a_strict_function_call() -> None:
@@ -1249,6 +1261,351 @@ def test_a_route_prefixed_price_governs_that_route_without_changing_another_rout
     assert shared_chat.cost_usd == pytest.approx(260e-6)
     assert len(jev_api.requests) == 2
     assert len(chat_requests) == 2
+
+
+GEMINI_DECISION = Model("gemini", "gemini-decision-2")
+GEMINI_PRICES = {"gemini-decision-2": Price(1e-7, 0.0)}
+GEMINI_QUESTIONS = {
+    **QUESTIONS,
+    "paired": {
+        "type": "noul",
+        "instructions": "Is it paired-end?",
+        "criteria": {"yes": "two mates per fragment"},
+    },
+}
+GEMINI_DECISION_BODY = (
+    b'{"model_version": "gemini-decision-2-001", "answers": {'
+    b'"assay": {"type": "choice", "choice": "bulk", "confidence": 0.62,'
+    b' "probabilities": {"single-cell": 0.12345678901234567891, "bulk": 0.8765432109876543}},'
+    b' "depth": {"type": "score", "score": 1.5, "confidence": 0.5,'
+    b' "legend": {"0": "low", "1": "mid", "2": "high"}, "probabilities": {"0": 0.25, "2": 0.75}},'
+    b' "paired": {"type": "noul", "noul": 0.9}},'
+    b' "usage": {"total_input_tokens": 10}}'
+)
+
+
+class GeminiApi:
+    """Plays Gemini's `/v1beta/decisions` HTTP API: keeps each request and its send time."""
+
+    def __init__(
+        self,
+        status: int = 200,
+        body: bytes = GEMINI_DECISION_BODY,
+        error: Exception | None = None,
+        *,
+        times: int | None = None,
+        headers: Mapping[str, str] | None = None,
+        clock: FakeClock | None = None,
+    ) -> None:
+        self.status, self.body, self.error = status, body, error
+        self.times = times
+        self.headers = {"content-type": "application/json", **(headers or {"retry-after": "0"})}
+        self.clock = clock or FakeClock()
+        self.requests: list[httpx.Request] = []
+        self.sent_at: list[float] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        self.sent_at.append(self.clock.now())
+        if self.times is not None and len(self.requests) > self.times:
+            return httpx.Response(200, content=GEMINI_DECISION_BODY, headers=self.headers)
+        if self.error is not None:
+            raise self.error
+        return httpx.Response(self.status, content=self.body, headers=self.headers)
+
+    def jev(self, prices: Prices | None = None) -> Jev:
+        """The `/jev` dispatcher with `GeminiJev` wired to this transport."""
+        table = prices or Prices(GEMINI_PRICES)
+        gemini = GeminiJev(table, api_key="test-gemini-key", transport=httpx.MockTransport(self))
+        return Jev(table, providers={"gemini": gemini})
+
+
+def test_gemini_decisions_pass_through_untouched_bill_input_tokens_and_feed_the_rate_gate(
+    conninfo: str,
+) -> None:
+    clock = FakeClock()
+    api = GeminiApi(clock=clock)
+    sent = json.loads(GEMINI_DECISION_BODY)
+    # Each 46-byte description plus GEMINI_QUESTIONS is 400 bytes of JSON: 100 estimated tokens,
+    # corrected to 10 by total_input_tokens so the second uncached call waits only 0.1 s.
+    first_desc = "GSE1: bulk RNA-seq " + "x" * 27
+    second_desc = "GSE2: bulk RNA-seq " + "y" * 27
+    limits = {"gemini": RateLimit(input_tokens_per_second=100)}
+    with (
+        gateway(
+            conninfo, {"jev": api.jev()}, prices=GEMINI_PRICES, clock=clock, limits=limits
+        ) as gw,
+        gw.meter("gemini-pass", ceiling_usd=1.0) as m,
+    ):
+        first = m.jev(GEMINI_DECISION, description=first_desc, questions=GEMINI_QUESTIONS)
+        again = m.jev(GEMINI_DECISION, description=first_desc, questions=GEMINI_QUESTIONS)
+        second = m.jev(GEMINI_DECISION, description=second_desc, questions=GEMINI_QUESTIONS)
+    for r in (first, again, second):
+        assert json.dumps(r.answers) == json.dumps(sent["answers"])
+        assert "human" not in r.answers
+        assert r.answers["depth"]["probabilities"] == {"0": 0.25, "2": 0.75}
+        assert r.answers["assay"]["probabilities"]["single-cell"] == 0.12345678901234567891
+        assert r.answers["paired"] == {"type": "noul", "noul": 0.9}
+    assert (first.cached, again.cached, second.cached) == (False, True, False)
+    assert first.usage == {"total_input_tokens": 10}
+    assert (first.cost_usd, again.cost_usd, again.first_cost_usd) == (
+        pytest.approx(1e-6),
+        0.0,
+        pytest.approx(1e-6),
+    )
+    assert (m.spent_usd, m.requests, m.cache_hits) == (pytest.approx(2e-6), 2, 1)
+    assert api.sent_at == pytest.approx([0.0, 0.1])
+    first_req, _ = api.requests
+    assert (first_req.method, str(first_req.url)) == (
+        "POST",
+        "https://generativelanguage.googleapis.com/v1beta/decisions",
+    )
+    assert first_req.headers["x-goog-api-key"] == "test-gemini-key"
+    assert first_req.headers["content-type"] == "application/json"
+    outbound = json.loads(first_req.content)
+    assert list(outbound) == ["model", "input", "questions"]
+    assert outbound == {
+        "model": "gemini-decision-2",
+        "input": [{"type": "text", "text": first_desc}],
+        "questions": GEMINI_QUESTIONS,
+    }
+    assert list(outbound["questions"]) == list(GEMINI_QUESTIONS)
+    with psycopg.connect(conninfo) as conn:
+        row = conn.execute(
+            "SELECT reply, usage, response FROM exchanges WHERE NOT cached ORDER BY id LIMIT 1"
+        ).fetchone()
+    assert row is not None
+    assert json.dumps(row[0]) == json.dumps({"answers": sent["answers"]})
+    assert (row[1], row[2]) == ({"total_input_tokens": 10}, sent)
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected_cost"),
+    [
+        ({"total_input_tokens": 40, "total_output_tokens": 0}, 4e-6),
+        (None, 0.0),
+    ],
+    ids=["billed-tokens", "no-usage"],
+)
+def test_a_blocked_gemini_decision_is_rejected_unretried_with_its_billed_tokens(
+    conninfo: str, usage: dict[str, int] | None, expected_cost: float
+) -> None:
+    payload: dict[str, Any] = {"prompt_feedback": {"block_reason": "SAFETY"}}
+    if usage is not None:
+        payload["usage"] = usage
+    api = GeminiApi(body=json.dumps(payload).encode(), times=1)
+    with (
+        gateway(conninfo, {"jev": api.jev()}, prices=GEMINI_PRICES) as gw,
+        gw.meter("blocked", ceiling_usd=1.0) as m,
+        pytest.raises(Rejected, match="SAFETY") as refused,
+    ):
+        m.jev(GEMINI_DECISION, description="GSE1: bulk RNA-seq", questions=QUESTIONS)
+    assert len(api.requests) == 1
+    assert (refused.value.cost_usd, refused.value.attempts) == (pytest.approx(expected_cost), 1)
+    assert (m.spent_usd, m.requests) == (pytest.approx(expected_cost), 1)
+    assert [(e.error, e.cost_usd) for e in read_record(conninfo)] == [
+        ("rejected", pytest.approx(expected_cost))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("api", "expected_wait", "expected_error"),
+    [
+        (
+            GeminiApi(
+                429,
+                b'{"error": {"code": 429, "message": "Resource has been exhausted",'
+                b' "status": "RESOURCE_EXHAUSTED"}}',
+                times=1,
+                headers={"Retry-After": "2"},
+            ),
+            2.0,
+            None,
+        ),
+        (
+            GeminiApi(
+                503, b'{"error": "unavailable"}', times=1, headers={"retry-after-ms": "1500"}
+            ),
+            1.5,
+            None,
+        ),
+        (GeminiApi(error=httpx.ConnectError("refused"), times=1), 1.0, None),
+        (GeminiApi(200, b"not json", times=1), 0.0, None),
+        (GeminiApi(200, b'{"usage": {"total_input_tokens": 9}}', times=1), 0.0, None),
+        (
+            GeminiApi(
+                200,
+                b'{"answers": {"human": {"type": "noul", "noul": 0.5}},'
+                b' "usage": {"total_input_tokens": true}}',
+                times=1,
+            ),
+            0.0,
+            None,
+        ),
+        (
+            GeminiApi(200, b'{"answers": {}, "usage": {"total_input_tokens": 9}}', times=1),
+            1.0,
+            None,
+        ),
+        (
+            GeminiApi(402, b'{"error": {"message": "Payment required"}}', times=1),
+            0.0,
+            ProviderExhausted,
+        ),
+        (
+            GeminiApi(429, b'{"error": {"message": "credit_balance_exhausted"}}', times=1),
+            0.0,
+            ProviderExhausted,
+        ),
+        (GeminiApi(400, b'{"error": {"message": "bad request"}}', times=1), 0.0, Rejected),
+        (GeminiApi(401, b'{"error": {"message": "bad key"}}', times=1), 0.0, Rejected),
+        (GeminiApi(403, b'{"error": {"message": "forbidden"}}', times=1), 0.0, Rejected),
+        (GeminiApi(404, b'{"error": {"message": "not found"}}', times=1), 0.0, Rejected),
+        (GeminiApi(422, b'{"error": {"message": "unprocessable"}}', times=1), 0.0, Rejected),
+    ],
+    ids=[
+        "429-resource-exhausted",
+        "503-unavailable",
+        "connect-error",
+        "invalid-json-200",
+        "missing-answers",
+        "bool-input-tokens",
+        "empty-answers",
+        "402-exhausted",
+        "exhausted-balance-marker",
+        "400-bad-request",
+        "401-unauthorized",
+        "403-forbidden",
+        "404-not-found",
+        "422-unprocessable",
+    ],
+)
+def test_gemini_decision_failures_retry_only_when_transient(
+    conninfo: str,
+    api: GeminiApi,
+    expected_wait: float,
+    expected_error: type[ProviderExhausted | Rejected] | None,
+) -> None:
+    api.requests.clear()
+    api.sent_at.clear()
+    with (
+        gateway(conninfo, {"jev": api.jev()}, prices=GEMINI_PRICES, clock=api.clock) as gw,
+        gw.meter("errors", ceiling_usd=1.0) as m,
+    ):
+        if expected_error is None:
+            reply = m.jev(GEMINI_DECISION, description="GSE1: bulk RNA-seq", questions=QUESTIONS)
+            assert (reply.attempts, len(api.requests)) == (2, 2)
+            assert [e.error for e in read_record(conninfo)] == ["provider_unavailable", None]
+            with psycopg.connect(conninfo) as conn:
+                rows = conn.execute(
+                    "SELECT attempt, waited_s FROM exchanges ORDER BY id"
+                ).fetchall()
+            assert rows == [(1, 0.0), (2, pytest.approx(expected_wait))]
+        else:
+            with pytest.raises(expected_error):
+                m.jev(GEMINI_DECISION, description="GSE1: bulk RNA-seq", questions=QUESTIONS)
+            assert len(api.requests) == 1
+            assert [e.error for e in read_record(conninfo)] == [expected_error.reason]
+
+
+@pytest.mark.parametrize(
+    ("model", "description", "questions"),
+    [
+        (dataclasses.replace(GEMINI_DECISION, thinking=False), "GSE1", QUESTIONS),
+        (dataclasses.replace(GEMINI_DECISION, effort="low"), "GSE1", QUESTIONS),
+        (dataclasses.replace(GEMINI_DECISION, temperature=0.0), "GSE1", QUESTIONS),
+        (GEMINI_DECISION, 123, QUESTIONS),
+        (GEMINI_DECISION, "GSE1", {"roi": {"type": "box", "instructions": "Where?"}}),
+        (
+            GEMINI_DECISION,
+            "GSE1",
+            {"order": {"type": "rank", "instructions": "Order them.", "criteria": ["a", "b"]}},
+        ),
+        (GEMINI_DECISION, "GSE1", {"q": "Is it human?"}),
+        (GEMINI_DECISION, "GSE1", {"q": {"type": "noul"}}),
+        (
+            GEMINI_DECISION,
+            "GSE1",
+            {"q": {"type": "noul", "instructions": "Is it?", "criteria": ["yes"]}},
+        ),
+        (
+            GEMINI_DECISION,
+            "GSE1",
+            {"q": {"type": "choice", "instructions": "Pick.", "criteria": {}}},
+        ),
+        (
+            GEMINI_DECISION,
+            "GSE1",
+            {"q": {"type": "choice", "instructions": "Pick.", "criteria": ["a"]}},
+        ),
+        (
+            GEMINI_DECISION,
+            "GSE1",
+            {"q": {"type": "score", "instructions": "Rate.", "criteria": []}},
+        ),
+        (
+            GEMINI_DECISION,
+            "GSE1",
+            {"q": {"type": "score", "instructions": "Rate.", "criteria": {"low": None}}},
+        ),
+    ],
+    ids=[
+        "thinking",
+        "effort",
+        "temperature",
+        "non-str-description",
+        "box-question",
+        "rank-question",
+        "non-dict-question",
+        "missing-instructions",
+        "noul-list-criteria",
+        "choice-empty-criteria",
+        "choice-list-criteria",
+        "score-empty-criteria",
+        "score-dict-criteria",
+    ],
+)
+def test_a_gemini_decision_call_with_invalid_form_or_questions_is_rejected_unsent(
+    conninfo: str, model: Model, description: Any, questions: Mapping[str, Any]
+) -> None:
+    api = GeminiApi()
+    with (
+        gateway(conninfo, {"jev": api.jev()}, prices=GEMINI_PRICES) as gw,
+        gw.meter("upfront", ceiling_usd=1.0) as m,
+        pytest.raises(Rejected) as refused,
+    ):
+        m.jev(model, description=description, questions=questions)
+    assert api.requests == []
+    assert refused.value.cost_usd == 0.0
+    assert [e.error for e in read_record(conninfo)] == ["rejected"]
+
+
+def test_a_gateway_with_no_gemini_key_serves_other_calls_and_rejects_gemini_decisions(
+    conninfo: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    prices_map = {**PRICES, **GEMINI_PRICES}
+    table = Prices(prices_map)
+    ts_api = JevApi()
+    typesafe = TypeSafeJev(table, api_key="test-key", transport=httpx2.MockTransport(ts_api))
+    providers = {
+        "chat": stand_in(lambda form: "ok", prices_map),
+        "jev": Jev(table, providers={"typesafe": typesafe}),
+    }
+    with (
+        gateway(conninfo, providers, prices=prices_map, retry_budget_s=0.0) as gw,
+        gw.meter("unkeyed", ceiling_usd=1.0) as m,
+    ):
+        assert m.chat(CHAT, user="hello").text == "ok"
+        assert "assay" in m.jev(JEV_MODEL, description="GSE1", questions=QUESTIONS).answers
+        with pytest.raises(Rejected, match="GEMINI_API_KEY") as missing:
+            m.jev(GEMINI_DECISION, description="GSE1", questions=QUESTIONS)
+        monkeypatch.setenv("GEMINI_API_KEY", "")
+        with pytest.raises(Rejected, match="GEMINI_API_KEY") as blank:
+            m.jev(GEMINI_DECISION, description="GSE2", questions=QUESTIONS)
+    assert (missing.value.cost_usd, blank.value.cost_usd) == (0.0, 0.0)
+    assert len(ts_api.requests) == 1
+    assert [e.error for e in read_record(conninfo)] == [None, None, "rejected", "rejected"]
 
 
 # The next test without its price lookup, whose LiteLLM import is too slow for the default run.
