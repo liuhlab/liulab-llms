@@ -1356,8 +1356,6 @@ def test_gemini_decisions_pass_through_untouched_bill_input_tokens_and_feed_the_
     clock = FakeClock()
     api = GeminiApi(clock=clock)
     sent = json.loads(GEMINI_DECISION_BODY)
-    # Each 46-byte description plus GEMINI_QUESTIONS is 400 bytes of JSON: 100 estimated tokens,
-    # corrected to 10 by total_input_tokens so the second uncached call waits only 0.1 s.
     first_desc = "GSE1: bulk RNA-seq " + "x" * 27
     second_desc = "GSE2: bulk RNA-seq " + "y" * 27
     limits = {"gemini": RateLimit(input_tokens_per_second=100)}
@@ -1439,7 +1437,7 @@ def test_a_blocked_gemini_decision_is_rejected_unretried_with_its_billed_tokens(
 
 
 @pytest.mark.parametrize(
-    ("api", "expected_wait", "expected_error"),
+    ("api", "expected_wait", "expected_cost", "expected_error"),
     [
         (
             GeminiApi(
@@ -1450,6 +1448,7 @@ def test_a_blocked_gemini_decision_is_rejected_unretried_with_its_billed_tokens(
                 headers={"Retry-After": "2"},
             ),
             2.0,
+            1e-6,
             None,
         ),
         (
@@ -1457,11 +1456,32 @@ def test_a_blocked_gemini_decision_is_rejected_unretried_with_its_billed_tokens(
                 503, b'{"error": "unavailable"}', times=1, headers={"retry-after-ms": "1500"}
             ),
             1.5,
+            1e-6,
             None,
         ),
-        (GeminiApi(error=httpx.ConnectError("refused"), times=1), 1.0, None),
-        (GeminiApi(200, b"not json", times=1), 0.0, None),
-        (GeminiApi(200, b'{"usage": {"total_input_tokens": 9}}', times=1), 0.0, None),
+        (GeminiApi(error=httpx.ConnectError("refused"), times=1), 1.0, 1e-6, None),
+        (GeminiApi(200, b"not json", times=1), 0.0, 1e-6, None),
+        (GeminiApi(200, b'{"usage": {"total_input_tokens": 9}}', times=1), 0.0, 1.9e-6, None),
+        (
+            GeminiApi(
+                200,
+                b'{"answers": {"q": null}, "usage": {"total_input_tokens": 9}}',
+                times=1,
+            ),
+            0.0,
+            1.9e-6,
+            None,
+        ),
+        (
+            GeminiApi(
+                200,
+                b'{"answers": {"q": {"type": "noul"}}, "usage": {"total_input_tokens": 9}}',
+                times=1,
+            ),
+            0.0,
+            1.9e-6,
+            None,
+        ),
         (
             GeminiApi(
                 200,
@@ -1470,28 +1490,32 @@ def test_a_blocked_gemini_decision_is_rejected_unretried_with_its_billed_tokens(
                 times=1,
             ),
             0.0,
+            1e-6,
             None,
         ),
         (
             GeminiApi(200, b'{"answers": {}, "usage": {"total_input_tokens": 9}}', times=1),
             1.0,
+            1.9e-6,
             None,
         ),
         (
             GeminiApi(402, b'{"error": {"message": "Payment required"}}', times=1),
+            0.0,
             0.0,
             ProviderExhausted,
         ),
         (
             GeminiApi(429, b'{"error": {"message": "credit_balance_exhausted"}}', times=1),
             0.0,
+            0.0,
             ProviderExhausted,
         ),
-        (GeminiApi(400, b'{"error": {"message": "bad request"}}', times=1), 0.0, Rejected),
-        (GeminiApi(401, b'{"error": {"message": "bad key"}}', times=1), 0.0, Rejected),
-        (GeminiApi(403, b'{"error": {"message": "forbidden"}}', times=1), 0.0, Rejected),
-        (GeminiApi(404, b'{"error": {"message": "not found"}}', times=1), 0.0, Rejected),
-        (GeminiApi(422, b'{"error": {"message": "unprocessable"}}', times=1), 0.0, Rejected),
+        (GeminiApi(400, b'{"error": {"message": "bad request"}}', times=1), 0.0, 0.0, Rejected),
+        (GeminiApi(401, b'{"error": {"message": "bad key"}}', times=1), 0.0, 0.0, Rejected),
+        (GeminiApi(403, b'{"error": {"message": "forbidden"}}', times=1), 0.0, 0.0, Rejected),
+        (GeminiApi(404, b'{"error": {"message": "not found"}}', times=1), 0.0, 0.0, Rejected),
+        (GeminiApi(422, b'{"error": {"message": "unprocessable"}}', times=1), 0.0, 0.0, Rejected),
     ],
     ids=[
         "429-resource-exhausted",
@@ -1499,6 +1523,8 @@ def test_a_blocked_gemini_decision_is_rejected_unretried_with_its_billed_tokens(
         "connect-error",
         "invalid-json-200",
         "missing-answers",
+        "null-answer-entry",
+        "malformed-noul-answer",
         "bool-input-tokens",
         "empty-answers",
         "402-exhausted",
@@ -1514,6 +1540,7 @@ def test_gemini_decision_failures_retry_only_when_transient(
     conninfo: str,
     api: GeminiApi,
     expected_wait: float,
+    expected_cost: float,
     expected_error: type[ProviderExhausted | Rejected] | None,
 ) -> None:
     api.requests.clear()
@@ -1525,7 +1552,15 @@ def test_gemini_decision_failures_retry_only_when_transient(
         if expected_error is None:
             reply = m.jev(GEMINI_DECISION, description="GSE1: bulk RNA-seq", questions=QUESTIONS)
             assert (reply.attempts, len(api.requests)) == (2, 2)
-            assert [e.error for e in read_record(conninfo)] == ["provider_unavailable", None]
+            assert (reply.cost_usd, reply.first_cost_usd, m.spent_usd) == (
+                pytest.approx(expected_cost),
+                pytest.approx(1e-6),
+                pytest.approx(expected_cost),
+            )
+            assert [(e.error, e.cost_usd) for e in read_record(conninfo)] == [
+                ("provider_unavailable", pytest.approx(expected_cost - 1e-6)),
+                (None, pytest.approx(1e-6)),
+            ]
             with psycopg.connect(conninfo) as conn:
                 rows = conn.execute(
                     "SELECT attempt, waited_s FROM exchanges ORDER BY id"
@@ -1734,8 +1769,6 @@ def test_openai_decisions_translate_questions_and_answers_and_dispatch_beside_ot
         },
         "paired": {"type": "noul", "noul": 0.9},
     }
-    # Each 77-byte description plus OPENAI_QUESTIONS is 400 bytes of JSON: 100 estimated tokens,
-    # corrected to 10 by input_tokens so the second uncached call waits only 0.1 s.
     first_desc = "GSE1: bulk RNA-seq " + "x" * 58
     second_desc = "GSE2: bulk RNA-seq " + "y" * 58
     limits = {"openai": RateLimit(input_tokens_per_second=100)}
@@ -1840,7 +1873,7 @@ def test_openai_decisions_translate_questions_and_answers_and_dispatch_beside_ot
         (
             OpenAIApi(200, b'{"answers": {}, "usage": {"input_tokens": 9}}', times=1),
             0.0,
-            1e-6,
+            1.9e-6,
             None,
         ),
         (
@@ -1851,7 +1884,7 @@ def test_openai_decisions_translate_questions_and_answers_and_dispatch_beside_ot
                 times=1,
             ),
             0.0,
-            1e-6,
+            1.9e-6,
             None,
         ),
         (
@@ -1863,7 +1896,7 @@ def test_openai_decisions_translate_questions_and_answers_and_dispatch_beside_ot
                 times=1,
             ),
             0.0,
-            1e-6,
+            1.9e-6,
             None,
         ),
         (
@@ -1976,11 +2009,15 @@ def test_openai_decision_failures_retry_only_when_transient(
                 OPENAI_DECISION, description="GSE1: bulk RNA-seq", questions=OPENAI_QUESTIONS
             )
             assert (reply.attempts, len(api.requests)) == (2, 2)
-            assert (reply.cost_usd, reply.first_cost_usd) == (
+            assert (reply.cost_usd, reply.first_cost_usd, m.spent_usd) == (
                 pytest.approx(expected_cost),
                 pytest.approx(1e-6),
+                pytest.approx(expected_cost),
             )
-            assert [e.error for e in read_record(conninfo)] == ["provider_unavailable", None]
+            assert [(e.error, e.cost_usd) for e in read_record(conninfo)] == [
+                ("provider_unavailable", pytest.approx(expected_cost - 1e-6)),
+                (None, pytest.approx(1e-6)),
+            ]
             with psycopg.connect(conninfo) as conn:
                 rows = conn.execute(
                     "SELECT attempt, waited_s FROM exchanges ORDER BY id"

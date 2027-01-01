@@ -244,12 +244,15 @@ class GeminiJev(_HttpDecisions):
             raise err
         answers, usage = body.get("answers"), body.get("usage")
         tokens = _tokens(usage, "total_input_tokens", "total_output_tokens")
-        if not isinstance(answers, dict) or not isinstance(usage, dict) or tokens is None:
-            raise ProviderUnavailable(
+        if not _valid_jev_answers(answers) or not isinstance(usage, dict) or tokens is None:
+            err = ProviderUnavailable(
                 "gemini's response lacks valid answers or usage",
                 status=200,
                 retry_after_s=retry_after_s(response.headers),
             )
+            if tokens is not None:
+                err.cost_usd = self._prices.tokens_cost(form, *tokens)
+            raise err
         input_tokens, output_tokens = tokens
         cost = self._prices.tokens_cost(form, input_tokens, output_tokens)
         return Attempt(
@@ -312,11 +315,14 @@ class OpenAIJev(_HttpDecisions):
         usage = body.get("usage")
         tokens = _tokens(usage, "input_tokens", "output_tokens")
         if mapped is None or not isinstance(usage, dict) or tokens is None:
-            raise ProviderUnavailable(
+            err = ProviderUnavailable(
                 "openai's response lacks valid answers or usage",
                 status=200,
                 retry_after_s=retry_after_s(response.headers),
             )
+            if tokens is not None:
+                err.cost_usd = self._prices.tokens_cost(form, *tokens)
+            raise err
         input_tokens, output_tokens = tokens
         cost = self._prices.tokens_cost(form, input_tokens, output_tokens)
         return Attempt(
@@ -476,6 +482,45 @@ def _tokens(usage: Any, input_key: str, output_key: str) -> tuple[int, int] | No
     return input_tokens, output_tokens
 
 
+def _valid_jev_answers(answers: Any) -> TypeGuard[dict[str, Any]]:
+    if not isinstance(answers, dict):
+        return False
+    for name, ans in answers.items():
+        if not isinstance(name, str) or not isinstance(ans, dict):
+            return False
+        kind = ans.get("type")
+        if kind == "noul":
+            if not _is_number(ans.get("noul")):
+                return False
+        elif kind == "choice":
+            probs = ans.get("probabilities")
+            if (
+                not isinstance(ans.get("choice"), str)
+                or not _is_number(ans.get("confidence"))
+                or not isinstance(probs, dict)
+                or not probs
+                or not all(isinstance(k, str) and _is_number(v) for k, v in probs.items())
+            ):
+                return False
+        elif kind == "score":
+            legend = ans.get("legend")
+            probs = ans.get("probabilities")
+            if (
+                not _is_number(ans.get("score"))
+                or not _is_number(ans.get("confidence"))
+                or not isinstance(legend, dict)
+                or not legend
+                or not all(isinstance(k, str) and v is not None for k, v in legend.items())
+                or not isinstance(probs, dict)
+                or not probs
+                or not all(isinstance(k, str) and _is_number(v) for k, v in probs.items())
+            ):
+                return False
+        else:
+            return False
+    return True
+
+
 def _openai_questions(questions: Mapping[str, Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for name, q in questions.items():
@@ -527,6 +572,7 @@ def _openai_answers(answers: Any) -> dict[str, Any] | None:
                 not isinstance(choice, str)
                 or not _is_number(confidence)
                 or not isinstance(raw_probs, list)
+                or not raw_probs
             ):
                 return None
             probs: dict[str, int | float] = {}
@@ -551,6 +597,7 @@ def _openai_answers(answers: Any) -> dict[str, Any] | None:
                 not _is_number(score)
                 or not _is_number(confidence)
                 or not isinstance(raw_probs, list)
+                or not raw_probs
             ):
                 return None
             legend: dict[str, str] = {}
