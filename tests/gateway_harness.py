@@ -21,7 +21,7 @@ from harness import Harness
 from labllm import Gateway
 from labllm.client import HttpTransport
 from labllm.server import Attempt, Prices, Provider, Record, Server
-from labllm.server.jev import TypeSafeJev
+from labllm.server.jev import Jev, TypeSafeJev
 from labllm.server.throwaway import throwaway_database
 from labllm.testing import Exchange, FakeClock, Price, _played_chat
 
@@ -94,7 +94,9 @@ def jev_stand_in(fn: Any, prices: Mapping[str, Price]) -> Provider:
         body = {"model": form["model"], "answers": answers, "usage": usage}
         return httpx2.Response(200, content=json.dumps(body).encode())
 
-    jev = TypeSafeJev(Prices(prices), api_key="test-key", transport=httpx2.MockTransport(api))
+    table = Prices(prices)
+    typesafe = TypeSafeJev(table, api_key="test-key", transport=httpx2.MockTransport(api))
+    jev = Jev(table, providers={"typesafe": typesafe})
 
     def provider(form: dict[str, Any]) -> Attempt:
         calling.form = form

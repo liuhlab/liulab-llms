@@ -3326,6 +3326,7 @@ packages:
   name: liulab-llms
   requires_dist:
   - fastjsonschema>=2.21
+  - httpx ; extra == 'gateway'
   - litellm==1.106.6 ; extra == 'gateway'
   - openai ; extra == 'gateway'
   - psycopg-pool>=3.2 ; extra == 'gateway'

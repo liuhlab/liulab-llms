@@ -45,7 +45,7 @@ from labllm.retry import BUDGET_S
 from labllm.server import Attempt, Prices, Provider, Record, Server
 from labllm.server.__main__ import main
 from labllm.server.chat import LiteLLMChat, request
-from labllm.server.jev import TypeSafeJev
+from labllm.server.jev import Jev, TypeSafeJev
 from labllm.server.limits import RateLimit
 from labllm.server.prices import litellm
 from labllm.server.settings import load
@@ -1151,6 +1151,104 @@ def test_a_gateway_with_no_jev_key_rejects_jev_calls(
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     with pytest.raises(Rejected, match="API key"):
         ask(conninfo, TypeSafeJev(Prices()))
+
+
+def test_the_jev_route_dispatches_by_provider_and_rejects_unserved_ones_unsent(
+    conninfo: str,
+) -> None:
+    api = JevApi()
+    sent = json.loads(JEV_BODY)
+    jev = Jev(Prices(), providers={"typesafe": api.jev()})
+    with (
+        gateway(conninfo, {"jev": jev}, prices={}) as gw,
+        gw.meter("dispatch", ceiling_usd=1.0) as m,
+    ):
+        first = m.jev(JEV_MODEL, description="GSE1: bulk RNA-seq", questions=QUESTIONS)
+        again = m.jev(JEV_MODEL, description="GSE1: bulk RNA-seq", questions=QUESTIONS)
+        with pytest.raises(Rejected) as refused:
+            m.jev(
+                Model("deepseek", DEEPSEEK), description="GSE1: bulk RNA-seq", questions=QUESTIONS
+            )
+    assert json.dumps(first.answers) == json.dumps(sent["answers"])
+    assert (first.cached, again.cached) == (False, True)
+    assert len(api.requests) == 1
+    assert refused.value.cost_usd == 0.0
+    assert m.spent_usd == pytest.approx(120 * 0.042e-6)
+    expected_key = "5954b171a7e07e8f5e3ec7b3809f31d72b715f9f98c7bfbfcf9cfc134452a45d"
+    paid, hit, rejected = read_record(conninfo)
+    assert (paid.key, paid.form, paid.reply, paid.error) == (
+        expected_key,
+        wire.jev_form(JEV_MODEL, description="GSE1: bulk RNA-seq", questions=QUESTIONS),
+        {"answers": sent["answers"]},
+        None,
+    )
+    assert (hit.key, hit.cached, hit.cost_usd) == (expected_key, True, 0.0)
+    assert (rejected.error, rejected.cost_usd, rejected.reply) == ("rejected", 0.0, None)
+
+
+@pytest.mark.usefixtures("provider_keys")
+def test_a_route_prefixed_price_governs_that_route_without_changing_another_route(
+    conninfo: str,
+) -> None:
+    settings_prices = {
+        "jev:gpt-6-luna": Price(0.10e-6, 0.0),
+        "shared-model": Price(1.0e-6, 4.0e-6),
+        "jev:shared-model": Price(0.20e-6, 0.0),
+        "jev:jev-only": Price(0.10e-6, 0.0),
+    }
+    prices = Prices(settings_prices)
+    chat_requests: list[httpx.Request] = []
+
+    def chat_api(request: httpx.Request) -> httpx.Response:
+        chat_requests.append(request)
+        body = {
+            **DEEPSEEK_REPLY,
+            "model": json.loads(request.read())["model"],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140},
+        }
+        return httpx.Response(200, json=body)
+
+    http = httpx.Client(transport=httpx.MockTransport(chat_api))
+    client = openai.OpenAI(api_key="test-key", http_client=http, max_retries=0)
+    chat = LiteLLMChat(prices, completion=functools.partial(litellm().completion, client=client))
+    jev_api = JevApi()
+    typesafe = TypeSafeJev(prices, api_key="test-key", transport=httpx2.MockTransport(jev_api))
+    jev = Jev(prices, providers={"typesafe": typesafe})
+
+    with gateway(conninfo, {"chat": chat, "jev": jev}, settings_prices) as gw:
+        with gw.meter("tight", ceiling_usd=0.002) as tight:
+            with pytest.raises(CeilingReached):
+                tight.chat(Model("openai", "gpt-6-luna", max_output_tokens=10_000), user="hello")
+            with pytest.raises(CeilingReached):
+                tight.chat(Model("openai", "shared-model", max_output_tokens=1_000), user="hello")
+            assert chat_requests == []
+            luna_jev = tight.jev(
+                Model("typesafe", "gpt-6-luna", max_output_tokens=10_000),
+                description="GSE1: bulk RNA-seq",
+                questions=QUESTIONS,
+            )
+            shared_jev = tight.jev(
+                Model("typesafe", "shared-model", max_output_tokens=1_000),
+                description="GSE1: bulk RNA-seq",
+                questions=QUESTIONS,
+            )
+        with gw.meter("chat", ceiling_usd=0.05) as chat_meter:
+            luna_chat = chat_meter.chat(
+                Model("openai", "gpt-6-luna", max_output_tokens=10_000), user="hello"
+            )
+            shared_chat = chat_meter.chat(
+                Model("openai", "shared-model", max_output_tokens=1_000), user="hello"
+            )
+            with pytest.raises(Rejected):
+                chat_meter.chat(Model("openai", "jev-only"), user="hello")
+
+    assert luna_jev.cost_usd == pytest.approx(12e-6)
+    assert shared_jev.cost_usd == pytest.approx(24e-6)
+    assert tight.spent_usd == pytest.approx(36e-6)
+    assert luna_chat.cost_usd == pytest.approx(30e-6)
+    assert shared_chat.cost_usd == pytest.approx(260e-6)
+    assert len(jev_api.requests) == 2
+    assert len(chat_requests) == 2
 
 
 # The next test without its price lookup, whose LiteLLM import is too slow for the default run.

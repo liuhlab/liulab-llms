@@ -15,7 +15,7 @@ from types import FrameType
 
 from labllm.server import Prices, Record, Server
 from labllm.server.chat import LiteLLMChat
-from labllm.server.jev import TypeSafeJev
+from labllm.server.jev import Jev
 from labllm.server.settings import load
 from labllm.server.throwaway import throwaway_database
 
@@ -42,7 +42,7 @@ def main(argv: list[str] | None = None) -> None:
             conninfo = stack.enter_context(throwaway_database())
         record = stack.enter_context(Record(conninfo))
         prices = Prices(settings.prices)
-        providers = {"chat": LiteLLMChat(prices), "jev": TypeSafeJev(prices)}
+        providers = {"chat": LiteLLMChat(prices), "jev": Jev(prices)}
         server = Server(
             record,
             prices,

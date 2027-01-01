@@ -1,11 +1,12 @@
-"""The real Jev provider: one attempt through TypeSafe's own SDK, with the SDK's retries off."""
+"""Closed-question providers on the `/jev` route, dispatched by the request form's provider."""
 
 import json
 import threading
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from labllm.errors import ProviderExhausted, ProviderUnavailable, Rejected
-from labllm.server.app import Attempt, retry_after_s
+from labllm.server.app import Attempt, Provider, retry_after_s
 from labllm.server.prices import Prices
 
 if TYPE_CHECKING:
@@ -113,11 +114,60 @@ class TypeSafeJev:
             return self._client
 
 
-def _check(form: dict[str, Any]) -> None:
-    if form["provider"] != "typesafe":
-        raise Rejected(f"the jev route takes TypeSafe models, not {form['provider']} ones")
+class Jev:
+    """Dispatches each `/jev` call to the provider its request form names.
+
+    Parameters
+    ----------
+    prices
+        Prices each response from its usage.
+    providers
+        Replaces or adds `/jev` providers by name, so a test can play a provider's HTTP API.
+    """
+
+    def __init__(
+        self,
+        prices: Prices,
+        *,
+        providers: Mapping[str, Provider] | None = None,
+    ) -> None:
+        self._providers: dict[str, Provider] = {
+            "typesafe": TypeSafeJev(prices),
+            **(providers or {}),
+        }
+
+    def __call__(self, form: dict[str, Any]) -> Attempt:
+        """Send `form` once to the `/jev` provider for ``form["provider"]``.
+
+        Raises
+        ------
+        Rejected
+            ``form["provider"]`` is not served on `/jev`, or the form fails `/jev`'s checks.
+        """
+        provider = self._providers.get(form["provider"])
+        if provider is None:
+            raise Rejected(f"the jev route does not serve {form['provider']} models")
+        check_jev_form(form)
+        return provider(form)
+
+
+def check_jev_form(form: dict[str, Any]) -> None:
+    """Refuse a `/jev` form lacking a description or questions, or setting chat settings.
+
+    Raises
+    ------
+    Rejected
+        `description` is not a string, `questions` is not a mapping, or `thinking`, `effort`
+        or `temperature` is set.
+    """
     if not isinstance(form.get("questions"), dict) or not isinstance(form.get("description"), str):
         raise Rejected("a Jev call needs a description and its questions by name")
     unused = [k for k in ("thinking", "effort", "temperature") if form["settings"][k] is not None]
     if unused:
         raise Rejected(f"Jev takes no {', '.join(unused)}")
+
+
+def _check(form: dict[str, Any]) -> None:
+    if form["provider"] != "typesafe":
+        raise Rejected(f"the jev route takes TypeSafe models, not {form['provider']} ones")
+    check_jev_form(form)
