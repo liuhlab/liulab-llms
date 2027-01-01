@@ -3,7 +3,8 @@
 It listens on loopback only; callers reach it through an SSH tunnel.
 
 Provider keys come from the environment, under the names LiteLLM reads, such as
-``DEEPSEEK_API_KEY``, and ``TYPESAFE_API_KEY`` for Jev.
+``DEEPSEEK_API_KEY``, ``GEMINI_API_KEY``, and ``OPENAI_API_KEY``, plus ``TYPESAFE_API_KEY``
+for TypeSafe on ``/jev``.
 """
 
 import argparse

@@ -81,10 +81,12 @@ class AgentReply:
 
 @dataclass(frozen=True)
 class JevReply:
-    """A Jev call's answer. `answers` is the JSON exactly as Jev returned it.
+    """A `/jev` call's answer across ``"typesafe"``, ``"gemini"``, and ``"openai"`` models.
 
-    From the real gateway it is the ``answers`` object of Jev's response, keyed by question
-    name: a question Jev left unanswered is absent. The other fields are `ChatReply`'s.
+    From the real gateway, `answers` maps each answered question's name to Jev's answer object
+    for ``"noul"``, ``"choice"``, or ``"score"``, untouched for TypeSafe and Gemini and
+    translated from OpenAI's decisions list. A question left unanswered or refused by the
+    provider is absent from `answers`. The other fields match `ChatReply`.
     """
 
     answers: Any
@@ -423,10 +425,13 @@ class Meter:
         questions: Mapping[str, Any],
         tag: str | None = None,
     ) -> JevReply:
-        """Ask Jev closed questions about `description` and wait for its answers.
+        """Ask `model` closed questions about `description` on `/jev` and wait for its answers.
 
-        `questions` maps each name to a question as Jev's API takes it, such as
-        ``{"type": "noul", "instructions": "Is it human?"}``; Jev answers under the same names.
+        Supports ``"typesafe"``, ``"gemini"``, and ``"openai"`` decision models. `questions`
+        maps each question name to a Jev question object of type ``"noul"``, ``"choice"``, or
+        ``"score"``, such as ``{"type": "noul", "instructions": "Is it human?"}``; TypeSafe
+        models also pass other Jev question types through to TypeSafe's SDK. The reply answers
+        under the same names and omits unanswered or refused questions.
         """
         form = wire.jev_form(model, description=description, questions=questions)
         r = self._call(form, tag)

@@ -1,6 +1,7 @@
 """Closed-question providers on the `/jev` route, dispatched by the request form's provider."""
 
 import json
+import math
 import os
 import threading
 from collections.abc import Mapping
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from typesafe_sdk import TypeSafeClient
 
 _GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
+_OPENAI_URL = "https://api.openai.com/v1/decisions"
 
 #: Substrings in an HTTP error body that mean a prepaid balance or spend cap is used up.
 _EXHAUSTED_MARKERS = (
@@ -235,6 +237,104 @@ class GeminiJev:
             return self._client, self._resolved_key
 
 
+class OpenAIJev:
+    """Sends a `/jev` form directly to OpenAI's `/v1/decisions` endpoint, once.
+
+    Parameters
+    ----------
+    prices
+        Prices each response from its usage.
+    api_key
+        OpenAI's key. By default ``OPENAI_API_KEY`` is read at the first OpenAI `/jev` call,
+        so a gateway without it still starts and serves other routes and providers.
+    transport
+        An ``httpx`` transport, so a test can play OpenAI's HTTP API.
+    """
+
+    def __init__(
+        self,
+        prices: Prices,
+        *,
+        api_key: str | None = None,
+        transport: "httpx.BaseTransport | None" = None,
+    ) -> None:
+        self._prices = prices
+        self._api_key = api_key
+        self._transport = transport
+        self._client: httpx.Client | None = None
+        self._resolved_key = ""
+        self._lock = threading.Lock()
+
+    def __call__(self, form: dict[str, Any]) -> Attempt:
+        """Send `form` once to OpenAI's decisions endpoint and return Jev-shaped answers.
+
+        Raises
+        ------
+        ProviderExhausted
+            OpenAI answered 402 or reported an exhausted balance or spend cap.
+        Rejected
+            OpenAI refused the request, the gateway has no ``OPENAI_API_KEY``, or the form asks
+            for a setting or question OpenAI does not take.
+        ProviderUnavailable
+            OpenAI failed in any other way, overload and rate limits included, or its response
+            lacks valid answers or usage. Empty answers are returned, not raised.
+        """
+        if form["provider"] != "openai":
+            raise Rejected(f"OpenAIJev takes openai models, not {form['provider']} ones")
+        check_jev_form(form)
+        check_decision_questions(form["questions"], min_options=2, allow_noul_criteria=False)
+        client, key = self._http()
+        payload = {
+            "model": form["model"],
+            "input": form["description"],
+            "questions": _openai_questions(form["questions"]),
+        }
+        content = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+        headers = {"authorization": f"Bearer {key}", "content-type": "application/json"}
+        import httpx
+
+        try:
+            response = client.post(_OPENAI_URL, content=content, headers=headers)
+        except httpx.HTTPError as e:
+            raise ProviderUnavailable(f"openai failed: {e}") from e
+        body = decode_decision_body("openai", response)
+        mapped = _openai_answers(body.get("answers"))
+        usage = body.get("usage")
+        tokens = _openai_tokens(usage)
+        if mapped is None or not isinstance(usage, dict) or tokens is None:
+            raise ProviderUnavailable(
+                "openai's response lacks valid answers or usage",
+                status=200,
+                retry_after_s=retry_after_s(response.headers),
+            )
+        input_tokens, output_tokens = tokens
+        cost = self._prices.tokens_cost(form, input_tokens, output_tokens)
+        return Attempt(
+            output=mapped,
+            usage=usage,
+            cost_usd=cost,
+            response=body,
+            input_tokens=input_tokens,
+        )
+
+    def _http(self) -> "tuple[httpx.Client, str]":
+        with self._lock:
+            if self._client is None:
+                key = (
+                    self._api_key if self._api_key is not None else os.environ.get("OPENAI_API_KEY")
+                )
+                if not key:
+                    raise Rejected("the gateway has no OpenAI API key: OPENAI_API_KEY is unset")
+                import httpx
+
+                self._client = httpx.Client(
+                    timeout=httpx.Timeout(600.0, connect=5.0),
+                    transport=self._transport,
+                )
+                self._resolved_key = key
+            return self._client, self._resolved_key
+
+
 class Jev:
     """Dispatches each `/jev` call to the provider its request form names.
 
@@ -255,6 +355,7 @@ class Jev:
         self._providers: dict[str, Provider] = {
             "typesafe": TypeSafeJev(prices),
             "gemini": GeminiJev(prices),
+            "openai": OpenAIJev(prices),
             **(providers or {}),
         }
 
@@ -372,6 +473,10 @@ def _is_count(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _is_number(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def _gemini_tokens(usage: Any) -> tuple[int, int] | None:
     if not isinstance(usage, dict):
         return None
@@ -381,6 +486,124 @@ def _gemini_tokens(usage: Any) -> tuple[int, int] | None:
     if not _is_count(input_tokens) or not _is_count(output_tokens):
         return None
     return input_tokens, output_tokens
+
+
+def _openai_tokens(usage: Any) -> tuple[int, int] | None:
+    if not isinstance(usage, dict):
+        return None
+    input_tokens = usage.get("input_tokens")
+    raw_out = usage.get("output_tokens")
+    output_tokens = 0 if raw_out is None else raw_out
+    if not _is_count(input_tokens) or not _is_count(output_tokens):
+        return None
+    return input_tokens, output_tokens
+
+
+def _openai_questions(questions: Mapping[str, Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for name, q in questions.items():
+        kind = q["type"]
+        instructions = q["instructions"]
+        if kind == "noul":
+            items.append({"type": "predicate", "name": name, "instructions": instructions})
+        elif kind == "choice":
+            choices = [
+                {"value": str(k), "description": str(k) if v is None else str(v)}
+                for k, v in q["criteria"].items()
+            ]
+            items.append(
+                {"type": "choice", "name": name, "instructions": instructions, "choices": choices}
+            )
+        else:
+            levels = [{"label": str(lvl), "description": str(lvl)} for lvl in q["criteria"]]
+            items.append(
+                {"type": "score", "name": name, "instructions": instructions, "levels": levels}
+            )
+    return items
+
+
+def _openai_answers(answers: Any) -> dict[str, Any] | None:
+    if not isinstance(answers, list):
+        return None
+    mapped: dict[str, Any] = {}
+    for item in answers:
+        if not isinstance(item, dict):
+            return None
+        kind = item.get("type")
+        name = item.get("name")
+        if kind == "refusal":
+            if name is not None and not isinstance(name, str):
+                return None
+            continue
+        if not isinstance(name, str):
+            return None
+        if kind == "predicate":
+            prob = item.get("probability")
+            if not _is_number(prob):
+                return None
+            mapped[name] = {"type": "noul", "noul": prob}
+        elif kind == "choice":
+            choice = item.get("choice")
+            confidence = item.get("confidence")
+            raw_probs = item.get("probabilities")
+            if (
+                not isinstance(choice, str)
+                or not _is_number(confidence)
+                or not isinstance(raw_probs, list)
+            ):
+                return None
+            probs: dict[str, int | float] = {}
+            for entry in raw_probs:
+                if not isinstance(entry, dict):
+                    return None
+                val, prob = entry.get("value"), entry.get("probability")
+                if not isinstance(val, str) or not _is_number(prob):
+                    return None
+                probs[val] = prob
+            mapped[name] = {
+                "type": "choice",
+                "choice": choice,
+                "confidence": confidence,
+                "probabilities": probs,
+            }
+        elif kind == "score":
+            score = item.get("score")
+            confidence = item.get("confidence")
+            raw_probs = item.get("probabilities")
+            if (
+                not _is_number(score)
+                or not _is_number(confidence)
+                or not isinstance(raw_probs, list)
+            ):
+                return None
+            legend: dict[str, str] = {}
+            probs = {}
+            for entry in raw_probs:
+                if not isinstance(entry, dict):
+                    return None
+                val = entry.get("value")
+                label = entry.get("label")
+                prob = entry.get("probability")
+                if (
+                    isinstance(val, bool)
+                    or not isinstance(val, int | str)
+                    or not isinstance(label, str)
+                    or not _is_number(prob)
+                ):
+                    return None
+                key = str(val)
+                legend[key] = label
+                probs[key] = prob
+            mapped[name] = {
+                "type": "score",
+                "score": score,
+                "confidence": confidence,
+                "legend": legend,
+                "probabilities": probs,
+            }
+        else:
+            return None
+    return mapped
 
 
 def _check(form: dict[str, Any]) -> None:

@@ -12,6 +12,11 @@ output_usd_per_million = 7.50
 input_usd_per_million = 0.10
 output_usd_per_million = 0.0
 
+# On /jev alone, so /chat keeps gpt-6-luna's output price from the pinned table.
+[prices."jev:gpt-6-luna"]
+input_usd_per_million = 0.10
+output_usd_per_million = 0.0
+
 # Shared by every TypeSafe key in the organization.
 [limits.typesafe]
 requests_per_second = 80

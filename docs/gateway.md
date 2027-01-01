@@ -16,8 +16,10 @@ It prints the address it serves, `http://127.0.0.1:8000` unless you pass `--port
 with Ctrl-C.
 
 To call real models, it needs the provider keys. Set them before you start it, under the
-names LiteLLM reads, such as `DEEPSEEK_API_KEY` or `OPENAI_API_KEY`. Jev's key goes in
-`TYPESAFE_API_KEY`. Without a key, calls to that provider fail.
+names LiteLLM reads, such as `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, or `OPENAI_API_KEY`.
+Closed-question calls on `/jev` read `TYPESAFE_API_KEY` for TypeSafe, `GEMINI_API_KEY` for
+Gemini, and `OPENAI_API_KEY` for OpenAI. Without a key, calls to that provider fail, while
+other providers keep working.
 
 A call with a PDF, Word, PowerPoint or Excel file goes to DeepSeek alone. The gateway
 uploads the file to DeepSeek with the same `DEEPSEEK_API_KEY`, and DeepSeek reads it into
@@ -43,7 +45,8 @@ export LABLLM_GATEWAY=http://127.0.0.1:8000
 
 A settings file is written in TOML. It names the database to keep, and prices for models
 missing from the price table that comes with LiteLLM. The gateway refuses a model with no
-price.
+price. A model that serves both `/chat` and `/jev` can set a price for `/jev` alone under
+`[prices."jev:<model>"]`. That entry leaves the `/chat` price unchanged.
 
 ```toml
 database = "dbname=labllm"
@@ -52,6 +55,10 @@ peak_margin_minutes = 5
 [prices."my-model"]
 input_usd_per_million = 0.5
 output_usd_per_million = 2.0
+
+[prices."jev:gpt-6-luna"]
+input_usd_per_million = 0.10
+output_usd_per_million = 0.0
 ```
 
 Some providers, such as DeepSeek, charge less outside their busy hours. A caller can ask for

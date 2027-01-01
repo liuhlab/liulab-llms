@@ -45,7 +45,7 @@ from labllm.retry import BUDGET_S
 from labllm.server import Attempt, Prices, Provider, Record, Server
 from labllm.server.__main__ import main
 from labllm.server.chat import LiteLLMChat, request
-from labllm.server.jev import GeminiJev, Jev, TypeSafeJev
+from labllm.server.jev import GeminiJev, Jev, OpenAIJev, TypeSafeJev
 from labllm.server.limits import RateLimit
 from labllm.server.prices import litellm
 from labllm.server.settings import load
@@ -323,6 +323,22 @@ def test_the_deployed_settings_price_gemini_decision_2() -> None:
         pytest.approx(1e-7),
         0.0,
         None,
+    )
+
+
+def test_the_deployed_settings_price_gpt_6_luna_on_jev_without_changing_chat() -> None:
+    settings = load(Path(__file__).resolve().parents[1] / "deploy/gateway/settings.toml")
+    prices = Prices(settings.prices)
+    jev_price = prices.price({"route": "jev", "provider": "openai", "model": "gpt-6-luna"})
+    chat_price = prices.price({"route": "chat", "provider": "openai", "model": "gpt-6-luna"})
+    assert (jev_price.input_usd_per_token, jev_price.output_usd_per_token, jev_price.off_peak) == (
+        pytest.approx(1e-7),
+        0.0,
+        None,
+    )
+    assert (chat_price.input_usd_per_token, chat_price.output_usd_per_token) == (
+        pytest.approx(1e-7),
+        pytest.approx(5e-7),
     )
 
 
@@ -1606,6 +1622,516 @@ def test_a_gateway_with_no_gemini_key_serves_other_calls_and_rejects_gemini_deci
     assert (missing.value.cost_usd, blank.value.cost_usd) == (0.0, 0.0)
     assert len(ts_api.requests) == 1
     assert [e.error for e in read_record(conninfo)] == [None, None, "rejected", "rejected"]
+
+
+OPENAI_DECISION = Model("openai", "gpt-6-luna")
+OPENAI_PRICES = {"jev:gpt-6-luna": Price(1e-7, 0.0)}
+OPENAI_QUESTIONS = {
+    "assay": {
+        "type": "choice",
+        "instructions": "Which assay is it?",
+        "criteria": {"single-cell": None, "bulk": "pooled cells"},
+    },
+    "depth": {"type": "score", "instructions": "How deep?", "criteria": ["low", "mid", "high"]},
+    "human": {"type": "noul", "instructions": "Is it human?"},
+    "paired": {"type": "noul", "instructions": "Is it paired-end?"},
+}
+OPENAI_DECISION_BODY = (
+    b'{"id": "dec_1", "object": "decision", "model": "gpt-6-luna-2026-11", "answers": ['
+    b'{"type": "choice", "name": "assay", "choice": "bulk", "confidence": 0.62,'
+    b' "probabilities": [{"value": "single-cell", "probability": 0.12345678901234567891},'
+    b' {"value": "bulk", "probability": 0.8765432109876543}]},'
+    b' {"type": "score", "name": "depth", "score": 1.5, "confidence": 0.5,'
+    b' "probabilities": [{"value": 0, "label": "low", "probability": 0.25},'
+    b' {"value": 2, "label": "high", "probability": 0.75}]},'
+    b' {"type": "refusal", "name": "human", "reason": "organism is not stated"},'
+    b' {"type": "predicate", "name": "paired", "probability": 0.9}],'
+    b' "usage": {"input_tokens": 10, "output_tokens": 0, "cached_tokens": 4}}'
+)
+
+
+class OpenAIApi:
+    """Plays OpenAI's `/v1/decisions` HTTP API: keeps each request and its send time."""
+
+    def __init__(
+        self,
+        status: int = 200,
+        body: bytes = OPENAI_DECISION_BODY,
+        error: Exception | None = None,
+        *,
+        times: int | None = None,
+        headers: Mapping[str, str] | None = None,
+        clock: FakeClock | None = None,
+    ) -> None:
+        self.status, self.body, self.error = status, body, error
+        self.times = times
+        self.headers = {"content-type": "application/json", **(headers or {"retry-after": "0"})}
+        self.clock = clock or FakeClock()
+        self.requests: list[httpx.Request] = []
+        self.sent_at: list[float] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        self.sent_at.append(self.clock.now())
+        if self.times is not None and len(self.requests) > self.times:
+            return httpx.Response(200, content=OPENAI_DECISION_BODY, headers=self.headers)
+        if self.error is not None:
+            raise self.error
+        return httpx.Response(self.status, content=self.body, headers=self.headers)
+
+    def jev(self, prices: Prices | None = None) -> Jev:
+        """The `/jev` dispatcher with `OpenAIJev` wired to this transport."""
+        table = prices or Prices(OPENAI_PRICES)
+        openai_jev = OpenAIJev(
+            table, api_key="test-openai-key", transport=httpx.MockTransport(self)
+        )
+        return Jev(table, providers={"openai": openai_jev})
+
+
+def test_openai_decisions_translate_questions_and_answers_and_dispatch_beside_other_providers(
+    conninfo: str,
+) -> None:
+    clock = FakeClock()
+    api = OpenAIApi(clock=clock)
+    ts_api = JevApi()
+    gemini_api = GeminiApi(clock=clock)
+    prices_map = {**GEMINI_PRICES, **OPENAI_PRICES}
+    table = Prices(prices_map)
+    jev = Jev(
+        table,
+        providers={
+            "typesafe": TypeSafeJev(
+                table, api_key="test-ts-key", transport=httpx2.MockTransport(ts_api)
+            ),
+            "gemini": GeminiJev(
+                table, api_key="test-gemini-key", transport=httpx.MockTransport(gemini_api)
+            ),
+            "openai": OpenAIJev(
+                table, api_key="test-openai-key", transport=httpx.MockTransport(api)
+            ),
+        },
+    )
+    sent = json.loads(OPENAI_DECISION_BODY)
+    expected_answers = {
+        "assay": {
+            "type": "choice",
+            "choice": "bulk",
+            "confidence": 0.62,
+            "probabilities": {
+                "single-cell": 0.12345678901234567891,
+                "bulk": 0.8765432109876543,
+            },
+        },
+        "depth": {
+            "type": "score",
+            "score": 1.5,
+            "confidence": 0.5,
+            "legend": {"0": "low", "2": "high"},
+            "probabilities": {"0": 0.25, "2": 0.75},
+        },
+        "paired": {"type": "noul", "noul": 0.9},
+    }
+    # Each 77-byte description plus OPENAI_QUESTIONS is 400 bytes of JSON: 100 estimated tokens,
+    # corrected to 10 by input_tokens so the second uncached call waits only 0.1 s.
+    first_desc = "GSE1: bulk RNA-seq " + "x" * 58
+    second_desc = "GSE2: bulk RNA-seq " + "y" * 58
+    limits = {"openai": RateLimit(input_tokens_per_second=100)}
+    with (
+        gateway(conninfo, {"jev": jev}, prices=prices_map, clock=clock, limits=limits) as gw,
+        gw.meter("multi-jev", ceiling_usd=1.0) as m,
+    ):
+        first = m.jev(OPENAI_DECISION, description=first_desc, questions=OPENAI_QUESTIONS)
+        again = m.jev(OPENAI_DECISION, description=first_desc, questions=OPENAI_QUESTIONS)
+        second = m.jev(OPENAI_DECISION, description=second_desc, questions=OPENAI_QUESTIONS)
+        ts_reply = m.jev(JEV_MODEL, description="GSE1: bulk RNA-seq", questions=QUESTIONS)
+        gem_reply = m.jev(
+            GEMINI_DECISION, description="GSE1: bulk RNA-seq", questions=GEMINI_QUESTIONS
+        )
+    for r in (first, again, second):
+        assert json.dumps(r.answers) == json.dumps(expected_answers)
+        assert "human" not in r.answers
+        assert r.answers["assay"]["probabilities"]["single-cell"] == 0.12345678901234567891
+    assert (first.cached, again.cached, second.cached) == (False, True, False)
+    assert first.usage == {"input_tokens": 10, "output_tokens": 0, "cached_tokens": 4}
+    assert (first.cost_usd, again.cost_usd, again.first_cost_usd) == (
+        pytest.approx(1e-6),
+        0.0,
+        pytest.approx(1e-6),
+    )
+    assert "later" in ts_reply.answers
+    assert gem_reply.answers["paired"] == {"type": "noul", "noul": 0.9}
+    assert (len(api.requests), len(ts_api.requests), len(gemini_api.requests)) == (2, 1, 1)
+    assert api.sent_at == pytest.approx([0.0, 0.1])
+    first_req, _ = api.requests
+    assert (first_req.method, str(first_req.url)) == (
+        "POST",
+        "https://api.openai.com/v1/decisions",
+    )
+    assert first_req.headers["authorization"] == "Bearer test-openai-key"
+    assert first_req.headers["content-type"] == "application/json"
+    outbound = json.loads(first_req.content)
+    assert list(outbound) == ["model", "input", "questions"]
+    assert outbound == {
+        "model": "gpt-6-luna",
+        "input": first_desc,
+        "questions": [
+            {
+                "type": "choice",
+                "name": "assay",
+                "instructions": "Which assay is it?",
+                "choices": [
+                    {"value": "single-cell", "description": "single-cell"},
+                    {"value": "bulk", "description": "pooled cells"},
+                ],
+            },
+            {
+                "type": "score",
+                "name": "depth",
+                "instructions": "How deep?",
+                "levels": [
+                    {"label": "low", "description": "low"},
+                    {"label": "mid", "description": "mid"},
+                    {"label": "high", "description": "high"},
+                ],
+            },
+            {"type": "predicate", "name": "human", "instructions": "Is it human?"},
+            {"type": "predicate", "name": "paired", "instructions": "Is it paired-end?"},
+        ],
+    }
+    with psycopg.connect(conninfo) as conn:
+        row = conn.execute(
+            "SELECT reply, usage, response FROM exchanges WHERE NOT cached ORDER BY id LIMIT 1"
+        ).fetchone()
+    assert row is not None
+    assert json.dumps(row[0]) == json.dumps({"answers": expected_answers})
+    assert (row[1], row[2]) == (
+        {"input_tokens": 10, "output_tokens": 0, "cached_tokens": 4},
+        sent,
+    )
+
+
+@pytest.mark.parametrize(
+    ("api", "expected_wait", "expected_cost", "expected_error"),
+    [
+        (
+            OpenAIApi(
+                429,
+                b'{"error": {"message": "Rate limit reached", "code": "rate_limit_exceeded"}}',
+                times=1,
+                headers={"Retry-After": "2"},
+            ),
+            2.0,
+            1e-6,
+            None,
+        ),
+        (
+            OpenAIApi(
+                503, b'{"error": "unavailable"}', times=1, headers={"retry-after-ms": "1500"}
+            ),
+            1.5,
+            1e-6,
+            None,
+        ),
+        (OpenAIApi(error=httpx.ConnectError("refused"), times=1), 1.0, 1e-6, None),
+        (OpenAIApi(200, b"not json", times=1), 0.0, 1e-6, None),
+        (
+            OpenAIApi(200, b'{"answers": {}, "usage": {"input_tokens": 9}}', times=1),
+            0.0,
+            1e-6,
+            None,
+        ),
+        (
+            OpenAIApi(
+                200,
+                b'{"answers": [{"type": "unknown", "name": "human"}],'
+                b' "usage": {"input_tokens": 9}}',
+                times=1,
+            ),
+            0.0,
+            1e-6,
+            None,
+        ),
+        (
+            OpenAIApi(
+                200,
+                b'{"answers": [{"type": "choice", "name": "assay", "choice": "bulk",'
+                b' "confidence": 0.6, "probabilities": {"bulk": 1.0}}],'
+                b' "usage": {"input_tokens": 9}}',
+                times=1,
+            ),
+            0.0,
+            1e-6,
+            None,
+        ),
+        (
+            OpenAIApi(
+                200,
+                b'{"answers": [{"type": "predicate", "name": "human", "probability": 0.5}],'
+                b' "usage": {"input_tokens": true}}',
+                times=1,
+            ),
+            0.0,
+            1e-6,
+            None,
+        ),
+        (
+            OpenAIApi(
+                200,
+                b'{"answers": [{"type": "refusal", "name": "human", "reason": "unclear"}],'
+                b' "usage": {"input_tokens": 10}}',
+                times=1,
+            ),
+            1.0,
+            2e-6,
+            None,
+        ),
+        (
+            OpenAIApi(402, b'{"error": {"message": "Payment required"}}', times=1),
+            0.0,
+            0.0,
+            ProviderExhausted,
+        ),
+        (
+            OpenAIApi(
+                429,
+                b'{"error": {"message": "You exceeded your current quota",'
+                b' "type": "insufficient_quota", "code": "insufficient_quota"}}',
+                times=1,
+            ),
+            0.0,
+            0.0,
+            ProviderExhausted,
+        ),
+        (
+            OpenAIApi(429, b'{"error": {"code": "credit_balance_exhausted"}}', times=1),
+            0.0,
+            0.0,
+            ProviderExhausted,
+        ),
+        (
+            OpenAIApi(429, b'{"error": {"code": "organization_spend_limit_exceeded"}}', times=1),
+            0.0,
+            0.0,
+            ProviderExhausted,
+        ),
+        (
+            OpenAIApi(429, b'{"error": {"code": "project_spend_limit_exceeded"}}', times=1),
+            0.0,
+            0.0,
+            ProviderExhausted,
+        ),
+        (
+            OpenAIApi(429, b'{"error": {"code": "organization_usage_limit_exceeded"}}', times=1),
+            0.0,
+            0.0,
+            ProviderExhausted,
+        ),
+        (OpenAIApi(400, b'{"error": {"message": "bad request"}}', times=1), 0.0, 0.0, Rejected),
+        (OpenAIApi(401, b'{"error": {"message": "bad key"}}', times=1), 0.0, 0.0, Rejected),
+        (OpenAIApi(403, b'{"error": {"message": "forbidden"}}', times=1), 0.0, 0.0, Rejected),
+        (OpenAIApi(404, b'{"error": {"message": "not found"}}', times=1), 0.0, 0.0, Rejected),
+        (OpenAIApi(422, b'{"error": {"message": "unprocessable"}}', times=1), 0.0, 0.0, Rejected),
+    ],
+    ids=[
+        "429-rate-limited",
+        "503-unavailable",
+        "connect-error",
+        "invalid-json-200",
+        "non-list-answers",
+        "unknown-answer-type",
+        "malformed-choice-probabilities",
+        "bool-input-tokens",
+        "all-refused-empty-output",
+        "402-exhausted",
+        "429-insufficient-quota",
+        "429-credit-balance-exhausted",
+        "429-org-spend-limit",
+        "429-project-spend-limit",
+        "429-org-usage-limit",
+        "400-bad-request",
+        "401-unauthorized",
+        "403-forbidden",
+        "404-not-found",
+        "422-unprocessable",
+    ],
+)
+def test_openai_decision_failures_retry_only_when_transient(
+    conninfo: str,
+    api: OpenAIApi,
+    expected_wait: float,
+    expected_cost: float,
+    expected_error: type[ProviderExhausted | Rejected] | None,
+) -> None:
+    api.requests.clear()
+    api.sent_at.clear()
+    with (
+        gateway(conninfo, {"jev": api.jev()}, prices=OPENAI_PRICES, clock=api.clock) as gw,
+        gw.meter("errors", ceiling_usd=1.0) as m,
+    ):
+        if expected_error is None:
+            reply = m.jev(
+                OPENAI_DECISION, description="GSE1: bulk RNA-seq", questions=OPENAI_QUESTIONS
+            )
+            assert (reply.attempts, len(api.requests)) == (2, 2)
+            assert (reply.cost_usd, reply.first_cost_usd) == (
+                pytest.approx(expected_cost),
+                pytest.approx(1e-6),
+            )
+            assert [e.error for e in read_record(conninfo)] == ["provider_unavailable", None]
+            with psycopg.connect(conninfo) as conn:
+                rows = conn.execute(
+                    "SELECT attempt, waited_s FROM exchanges ORDER BY id"
+                ).fetchall()
+            assert rows == [(1, 0.0), (2, pytest.approx(expected_wait))]
+        else:
+            with pytest.raises(expected_error):
+                m.jev(OPENAI_DECISION, description="GSE1: bulk RNA-seq", questions=OPENAI_QUESTIONS)
+            assert len(api.requests) == 1
+            assert [e.error for e in read_record(conninfo)] == [expected_error.reason]
+
+
+@pytest.mark.parametrize(
+    ("model", "description", "questions", "env_key"),
+    [
+        (
+            OPENAI_DECISION,
+            "GSE1",
+            {"q": {"type": "choice", "instructions": "Pick.", "criteria": {}}},
+            "test-openai-key",
+        ),
+        (
+            OPENAI_DECISION,
+            "GSE1",
+            {"q": {"type": "choice", "instructions": "Pick.", "criteria": {"only": "one"}}},
+            "test-openai-key",
+        ),
+        (
+            OPENAI_DECISION,
+            "GSE1",
+            {"q": {"type": "score", "instructions": "Rate.", "criteria": []}},
+            "test-openai-key",
+        ),
+        (
+            OPENAI_DECISION,
+            "GSE1",
+            {"q": {"type": "score", "instructions": "Rate.", "criteria": ["low"]}},
+            "test-openai-key",
+        ),
+        (
+            OPENAI_DECISION,
+            "GSE1",
+            {
+                "q": {
+                    "type": "noul",
+                    "instructions": "Is it paired-end?",
+                    "criteria": {"yes": "two mates"},
+                }
+            },
+            "test-openai-key",
+        ),
+        (
+            OPENAI_DECISION,
+            "GSE1",
+            {"roi": {"type": "box", "instructions": "Where?"}},
+            "test-openai-key",
+        ),
+        (
+            OPENAI_DECISION,
+            "GSE1",
+            {"order": {"type": "rank", "instructions": "Order them.", "criteria": ["a", "b"]}},
+            "test-openai-key",
+        ),
+        (
+            dataclasses.replace(OPENAI_DECISION, thinking=False),
+            "GSE1",
+            OPENAI_QUESTIONS,
+            "test-openai-key",
+        ),
+        (
+            dataclasses.replace(OPENAI_DECISION, effort="low"),
+            "GSE1",
+            OPENAI_QUESTIONS,
+            "test-openai-key",
+        ),
+        (
+            dataclasses.replace(OPENAI_DECISION, temperature=0.0),
+            "GSE1",
+            OPENAI_QUESTIONS,
+            "test-openai-key",
+        ),
+        (OPENAI_DECISION, 123, OPENAI_QUESTIONS, "test-openai-key"),
+        (OPENAI_DECISION, "GSE1", OPENAI_QUESTIONS, None),
+        (OPENAI_DECISION, "GSE1", OPENAI_QUESTIONS, ""),
+    ],
+    ids=[
+        "choice-empty-criteria",
+        "choice-one-option",
+        "score-empty-criteria",
+        "score-one-level",
+        "noul-non-empty-criteria",
+        "box-question",
+        "rank-question",
+        "thinking",
+        "effort",
+        "temperature",
+        "non-str-description",
+        "missing-openai-key",
+        "blank-openai-key",
+    ],
+)
+def test_an_openai_decision_call_with_invalid_form_questions_or_missing_key_is_rejected_unsent(
+    conninfo: str,
+    monkeypatch: pytest.MonkeyPatch,
+    model: Model,
+    description: Any,
+    questions: Mapping[str, Any],
+    env_key: str | None,
+) -> None:
+    if env_key is None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", env_key)
+    prices_map = {**PRICES, **GEMINI_PRICES, **OPENAI_PRICES}
+    table = Prices(prices_map)
+    openai_api = OpenAIApi()
+    ts_api = JevApi()
+    gemini_api = GeminiApi()
+    jev_providers: dict[str, Provider] = {
+        "typesafe": TypeSafeJev(
+            table, api_key="test-ts-key", transport=httpx2.MockTransport(ts_api)
+        ),
+        "gemini": GeminiJev(
+            table, api_key="test-gemini-key", transport=httpx.MockTransport(gemini_api)
+        ),
+    }
+    if env_key is not None:
+        # Leave `"openai"` to `Jev`'s own default when `OPENAI_API_KEY` is absent; inject the
+        # mock transport otherwise so any mistaken send stays offline and fails the assertion.
+        jev_providers["openai"] = OpenAIJev(table, transport=httpx.MockTransport(openai_api))
+    providers = {
+        "chat": stand_in(lambda form: "ok", prices_map),
+        "jev": Jev(table, providers=jev_providers),
+    }
+    with (
+        gateway(conninfo, providers, prices=prices_map, retry_budget_s=0.0) as gw,
+        gw.meter("upfront", ceiling_usd=1.0) as m,
+    ):
+        with pytest.raises(Rejected) as refused:
+            m.jev(model, description=description, questions=questions)
+        if not env_key:
+            assert "OPENAI_API_KEY" in str(refused.value)
+            assert m.chat(CHAT, user="hello").text == "ok"
+            assert "assay" in m.jev(JEV_MODEL, description="GSE1", questions=QUESTIONS).answers
+            assert (
+                m.jev(GEMINI_DECISION, description="GSE1", questions=GEMINI_QUESTIONS).answers[
+                    "paired"
+                ]["noul"]
+                == 0.9
+            )
+    assert openai_api.requests == []
+    assert refused.value.cost_usd == 0.0
+    expected_errors = ["rejected", None, None, None] if not env_key else ["rejected"]
+    assert [e.error for e in read_record(conninfo)] == expected_errors
 
 
 # The next test without its price lookup, whose LiteLLM import is too slow for the default run.
