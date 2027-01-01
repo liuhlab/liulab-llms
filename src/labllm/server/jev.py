@@ -286,6 +286,17 @@ class OpenAIJev(_HttpDecisions):
     def _headers(self, key: str) -> dict[str, str]:
         return {"authorization": f"Bearer {key}"}
 
+    def as_sent(self, form: dict[str, Any]) -> dict[str, Any]:
+        """Return `form` with the translated questions OpenAI is sent, for its reservation."""
+        if form.get("provider") != "openai":
+            return form
+        try:
+            check_jev_form(form)
+            check_decision_questions(form["questions"], min_options=2, allow_noul_criteria=False)
+        except Rejected:
+            return form
+        return {**form, "questions": _openai_questions(form["questions"])}
+
     def __call__(self, form: dict[str, Any]) -> Attempt:
         """Send `form` once to OpenAI's decisions endpoint and return Jev-shaped answers.
 
@@ -357,6 +368,12 @@ class Jev:
             "openai": OpenAIJev(prices),
             **(providers or {}),
         }
+
+    def as_sent(self, form: dict[str, Any]) -> dict[str, Any]:
+        """Return `form` as its `/jev` provider sends it, for its reservation."""
+        provider = self._providers.get(form["provider"])
+        fn = getattr(provider, "as_sent", None)
+        return fn(form) if fn is not None else form
 
     def __call__(self, form: dict[str, Any]) -> Attempt:
         """Send `form` once to the `/jev` provider for ``form["provider"]``.

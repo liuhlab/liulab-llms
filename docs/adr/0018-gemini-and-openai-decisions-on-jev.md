@@ -18,4 +18,5 @@ search:
 - Each `/jev` provider reads its API key at its first call, so a gateway missing `TYPESAFE_API_KEY`, `GEMINI_API_KEY`, or `OPENAI_API_KEY` still serves the other routes and providers.
 - When Gemini blocks a prompt through `prompt_feedback.block_reason`, the gateway attaches any billed input cost to `Rejected.cost_usd` and does not retry.
 - When OpenAI refuses every question in a call, the empty answer mapping follows the server's empty-reply retry as `ProviderUnavailable`.
+- `OpenAIJev` exposes its translated questions through `as_sent`, so the ceiling reservation covers the expanded request.
 - Tests play Gemini's and OpenAI's HTTP endpoints with `httpx.MockTransport` under a real `Server` and `Record`.

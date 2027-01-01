@@ -1772,17 +1772,18 @@ def test_openai_decisions_translate_questions_and_answers_and_dispatch_beside_ot
     first_desc = "GSE1: bulk RNA-seq " + "x" * 58
     second_desc = "GSE2: bulk RNA-seq " + "y" * 58
     limits = {"openai": RateLimit(input_tokens_per_second=100)}
-    with (
-        gateway(conninfo, {"jev": jev}, prices=prices_map, clock=clock, limits=limits) as gw,
-        gw.meter("multi-jev", ceiling_usd=1.0) as m,
-    ):
-        first = m.jev(OPENAI_DECISION, description=first_desc, questions=OPENAI_QUESTIONS)
-        again = m.jev(OPENAI_DECISION, description=first_desc, questions=OPENAI_QUESTIONS)
-        second = m.jev(OPENAI_DECISION, description=second_desc, questions=OPENAI_QUESTIONS)
-        ts_reply = m.jev(JEV_MODEL, description="GSE1: bulk RNA-seq", questions=QUESTIONS)
-        gem_reply = m.jev(
-            GEMINI_DECISION, description="GSE1: bulk RNA-seq", questions=GEMINI_QUESTIONS
-        )
+    with gateway(conninfo, {"jev": jev}, prices=prices_map, clock=clock, limits=limits) as gw:
+        with gw.meter("tight-openai", ceiling_usd=40e-6) as tight, pytest.raises(CeilingReached):
+            tight.jev(OPENAI_DECISION, description="GSE1", questions=OPENAI_QUESTIONS)
+        assert api.requests == []
+        with gw.meter("multi-jev", ceiling_usd=1.0) as m:
+            first = m.jev(OPENAI_DECISION, description=first_desc, questions=OPENAI_QUESTIONS)
+            again = m.jev(OPENAI_DECISION, description=first_desc, questions=OPENAI_QUESTIONS)
+            second = m.jev(OPENAI_DECISION, description=second_desc, questions=OPENAI_QUESTIONS)
+            ts_reply = m.jev(JEV_MODEL, description="GSE1: bulk RNA-seq", questions=QUESTIONS)
+            gem_reply = m.jev(
+                GEMINI_DECISION, description="GSE1: bulk RNA-seq", questions=GEMINI_QUESTIONS
+            )
     for r in (first, again, second):
         assert json.dumps(r.answers) == json.dumps(expected_answers)
         assert "human" not in r.answers
