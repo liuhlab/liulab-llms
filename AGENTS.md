@@ -132,7 +132,7 @@ example earns its keep. Say the surprising thing in one sentence and stop.
 | When | Read |
 | --- | --- |
 | Before changing code | `GLOSSARY.md`, then any ADR covering the area |
-| Before changing the wire or a gateway | `docs/adr/0001-the-call-layers-wire.md`, `tests/harness.py` |
+| Before changing the wire or a gateway | `docs/adr/0001-the-call-layers-wire.md`, `src/labllm/server/app.py`, `tests/harness.py` |
 | Writing anything | `docs/agents/writing.md` |
 
 The issue tracker, triage labels and domain docs are the lab defaults, the page `/lab-setup`
