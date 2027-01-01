@@ -7,6 +7,23 @@ sets one.
 
 ## [Unreleased]
 
+## [2027.1.0] - 2027-01-01
+
+### Added
+
+- The lab gateway now serves `"gemini"` and `"openai"` decision models alongside `"typesafe"`
+  on `/jev`, for closed-question calls from `Meter.jev` and `Unit.jev`. Questions of type
+  `"noul"`, `"choice"` and `"score"` keep one request form and one reply shape across all
+  three providers. The gateway reads `GEMINI_API_KEY` for Gemini and `OPENAI_API_KEY` for
+  OpenAI. It translates OpenAI's decisions list into Jev's answer shape, and leaves
+  unanswered or refused questions out of `answers`. TypeSafe cache keys do not change. This
+  arrives with an upgrade of the lab gateway and needs no new client.
+- A settings file can price a model for one route alone under `[prices."<route>:<model>"]`,
+  such as `[prices."jev:gpt-6-luna"]`. A model that serves both `/chat` and `/jev` can bill
+  zero output cost on `/jev` and keep its `/chat` output price. The lab gateway's settings
+  now price `gemini-helium`, `gemini-decision-2` and `jev:gpt-6-luna`, and the gateway setup
+  steps include `GEMINI_API_KEY`.
+
 ## [2026.11.10] - 2026-11-26
 
 ### Added
