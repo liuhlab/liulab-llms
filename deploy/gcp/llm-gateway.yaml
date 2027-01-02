@@ -19,7 +19,7 @@ resources:
 
 envs:
   # Moving this tag, then rerunning `sky launch`, is the upgrade.
-  GATEWAY_TAG: v2026.11.10
+  GATEWAY_TAG: v2027.1.0
   BACKUP_BUCKET: null
 
 # The cloud-neutral install, synced to the VM.
